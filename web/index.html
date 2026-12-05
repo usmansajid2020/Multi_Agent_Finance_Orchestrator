@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#17251e">
+    <meta name="description" content="Finance operations with a clear transaction ledger, budgets, and reviewable analysis.">
+    <title>Finance Operations</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Finance Operations home">
+        <span class="brand-mark">F</span>
+        <span><strong>Finance Operations</strong><small>CONTROL CENTER</small></span>
+      </a>
+      <div class="top-actions">
+        <span class="connection"><i></i> LEDGER CONNECTED</span>
+        <button id="refresh" class="quiet-button" type="button" aria-label="Refresh data">↻</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">FINANCE WORKSPACE <span>/</span> OVERVIEW</p>
+          <h1>Know where your money is going.</h1>
+          <p class="subtitle">Keep the ledger up to date, monitor budgets, and review clear findings from your finance agents.</p>
+        </div>
+        <a class="api-link" href="/api/protocols">API &amp; agent connections <span>↗</span></a>
+      </section>
+
+      <section class="metrics" aria-label="Monthly account summary">
+        <article class="metric">
+          <div class="metric-label">ACCOUNT BALANCE <span class="metric-icon green">◈</span></div>
+          <strong id="balance" class="metric-value">$0.00</strong>
+          <small id="account-name">Operating account · USD</small>
+        </article>
+        <article class="metric">
+          <div class="metric-label">MONTHLY EXPENSES <span class="metric-icon orange">↘</span></div>
+          <strong id="expenses" class="metric-value">$0.00</strong>
+          <small id="month-label">Posted this month</small>
+        </article>
+        <article class="metric">
+          <div class="metric-label">TRANSACTIONS <span class="metric-icon violet">▤</span></div>
+          <strong id="transaction-count" class="metric-value">0</strong>
+          <small id="pending-count">0 pending review</small>
+        </article>
+        <article class="metric">
+          <div class="metric-label">BUDGET CATEGORIES <span class="metric-icon blue">◷</span></div>
+          <strong id="budget-count" class="metric-value">0</strong>
+          <small>Monthly limits configured</small>
+        </article>
+      </section>
+
+      <section class="columns">
+        <article class="panel">
+          <div class="panel-heading">
+            <div><p class="eyebrow">LEDGER</p><h2>Add a transaction</h2></div>
+          </div>
+          <form id="transaction-form" class="form-grid">
+            <label class="wide">Merchant or source<input name="merchant" maxlength="120" placeholder="e.g. Office supplies" required></label>
+            <label>Category<input name="category" maxlength="60" placeholder="e.g. office" required></label>
+            <label>Type<select name="kind"><option value="expense">Expense</option><option value="income">Income</option></select></label>
+            <label>Amount (USD)<input name="amount" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
+            <label>Date<input name="date" type="date" required></label>
+            <label>Status<select name="status"><option value="posted">Posted</option><option value="pending">Pending</option></select></label>
+            <label>Description <span class="optional">(optional)</span><input name="description" maxlength="300" placeholder="Add a note"></label>
+            <div class="wide form-end"><button class="primary-button" type="submit">Save transaction <span>↗</span></button></div>
+          </form>
+        </article>
+
+        <article class="panel">
+          <div class="panel-heading">
+            <div><p class="eyebrow">SPENDING PLAN</p><h2>Set a monthly budget</h2></div>
+          </div>
+          <form id="budget-form" class="budget-form">
+            <label>Category<input name="category" maxlength="60" placeholder="e.g. travel" required></label>
+            <label>Monthly limit (USD)<input name="limit" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
+            <button class="secondary-button" type="submit">Save budget</button>
+          </form>
+          <div class="subheading"><h3>Budget status</h3><span id="budget-period"></span></div>
+          <div id="budgets" class="budget-list"><p class="empty-note">Add a budget to track category spending.</p></div>
+        </article>
+      </section>
+
+      <section class="columns lower-columns">
+        <article class="panel ledger-panel" id="ledger">
+          <div class="panel-heading ledger-heading">
+            <div><p class="eyebrow">RECENT ACTIVITY</p><h2>Transaction ledger</h2></div>
+            <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search merchant" aria-label="Search merchant"></label>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>MERCHANT</th><th>CATEGORY</th><th>DATE</th><th>STATUS</th><th class="right">AMOUNT</th></tr></thead>
+              <tbody id="transactions"><tr><td class="empty-cell" colspan="5">Loading ledger…</td></tr></tbody>
+            </table>
+          </div>
+          <p class="table-caption" id="table-caption"></p>
+        </article>
+
+        <article class="panel review-panel">
+          <div class="panel-heading">
+            <div><p class="eyebrow">COORDINATED ANALYSIS</p><h2>Finance review</h2></div>
+            <span class="ready"><i></i> READY</span>
+          </div>
+          <p class="review-copy">Run the analysts in sequence. Review their evidence and decide what needs follow-up.</p>
+          <button id="run-review" class="primary-button full-button" type="button">Run finance review <span>✳</span></button>
+          <div id="review-result" class="review-result">
+            <div class="review-empty"><span>✳</span><strong>Ready when you are</strong><small>Your latest findings will appear here with their supporting evidence.</small></div>
+          </div>
+          <div class="agent-list">
+            <div><span class="agent-mark transaction-agent">T</span><span><strong>Transaction analyst</strong><small>Monthly totals by category</small></span></div>
+            <div><span class="agent-mark risk-agent">R</span><span><strong>Risk analyst</strong><small>Large expenses and matches</small></span></div>
+            <div><span class="agent-mark budget-agent">B</span><span><strong>Budget analyst</strong><small>Spend against category limits</small></span></div>
+            <div><span class="agent-mark report-agent">✳</span><span><strong>Reporting agent</strong><small>Prioritized review suggestions</small></span></div>
+          </div>
+          <p class="human-note">People make decisions. Agents do not approve or send payments.</p>
+        </article>
+      </section>
+
+      <section class="protocol-strip">
+        <div><p class="eyebrow">INTEROPERABILITY</p><strong>Use the same finance workflow from your agent tools.</strong></div>
+        <a href="/.well-known/agent-card.json"><b class="protocol-mark a2a">A</b><span><strong>A2A</strong><small>Agent card &amp; tasks</small></span><i>↗</i></a>
+        <a href="/api/protocols"><b class="protocol-mark mcp">M</b><span><strong>MCP</strong><small>Finance tools</small></span><i>↗</i></a>
+      </section>
+
+      <footer><span>Finance Operations <i>·</i> USD ledger</span><span>Clear records. Reviewable analysis.</span></footer>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>
