@@ -1,8 +1,10 @@
-import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import finance
 from app import a2a_request, handle_request, mcp_request
@@ -60,6 +62,8 @@ class FinanceApplicationTests(unittest.TestCase):
             overview["budgetUtilization"],
             [{"category": "office", "spent": 400, "limit": 500, "utilizationPercent": 80}],
         )
+        self.assertEqual(len(overview["monthlyTrend"]), 6)
+        self.assertEqual(overview["monthlyTrend"][-1]["expenses"], 400)
 
     def test_transaction_validation_rejects_bad_amount_and_type(self):
         with self.assertRaisesRegex(ValueError, "positive number"):
@@ -68,6 +72,12 @@ class FinanceApplicationTests(unittest.TestCase):
             self.add_transaction(amount="3.456")
         with self.assertRaisesRegex(ValueError, "expense or income"):
             self.add_transaction(kind="transfer")
+        with self.assertRaisesRegex(ValueError, "maximum supported"):
+            self.add_transaction(amount="99999999999999999")
+        with self.assertRaisesRegex(ValueError, "maximum supported"):
+            self.add_transaction(amount="1e1000000000")
+        with self.assertRaisesRegex(ValueError, "YYYY-MM-DD"):
+            self.add_transaction(date="20260101")
 
     def test_future_transactions_must_be_pending(self):
         future_date = (date.today() + timedelta(days=1)).isoformat()
@@ -76,6 +86,36 @@ class FinanceApplicationTests(unittest.TestCase):
 
         pending = self.add_transaction(date=future_date, status="pending")
         self.assertEqual(pending["status"], "pending")
+
+    def test_posting_a_pending_transaction_updates_balance_and_audit_history(self):
+        pending = self.add_transaction(status="pending")
+        self.assertEqual(finance.get_overview(self.database_path)["balance"], 0)
+
+        status, response, _ = self.request(
+            "POST", f"/api/transactions/{pending['id']}/post", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["transaction"]["status"], "posted")
+        self.assertEqual(finance.get_overview(self.database_path)["balance"], -125.5)
+
+        status, audit, _ = self.request(
+            "GET", f"/api/transactions/{pending['id']}/events"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([event["event_type"] for event in audit["events"]], ["created", "posted"])
+        self.assertEqual(audit["events"][-1]["previous_status"], "pending")
+
+        status, conflict, _ = self.request(
+            "POST", f"/api/transactions/{pending['id']}/post", {}
+        )
+        self.assertEqual(status, 409)
+        self.assertIn("Only pending", conflict["error"])
+
+        status, missing, _ = self.request(
+            "POST", f"/api/transactions/{'a' * 32}/post", {}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["error"], "Transaction not found.")
 
     def test_sql_filters_are_bound_and_invalid_filters_are_reported(self):
         self.add_transaction()
@@ -125,6 +165,104 @@ class FinanceApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["budgets"][0]["category"], "travel")
 
+    def test_csv_import_is_atomic_and_export_preserves_quoted_fields(self):
+        csv_text = (
+            "merchant,category,amount,kind,status,date,description\r\n"
+            '"North, Inc.",sales,2500,income,posted,,Customer payment\r\n'
+            "Coffee shop,meals,18.75,expense,posted,,Team meeting\r\n"
+            "=1+1,other,1,expense,posted,,Spreadsheet formula as text\r\n"
+        )
+        status, imported, _ = self.request(
+            "POST", "/api/transactions/import", {"csv": csv_text}
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(imported["imported"], 3)
+
+        before = len(finance.list_transactions(database_path=self.database_path))
+        status, duplicate, _ = self.request(
+            "POST", "/api/transactions/import", {"csv": csv_text}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(duplicate["duplicateImport"])
+        self.assertEqual(duplicate["previouslyImported"], 3)
+        self.assertEqual(len(finance.list_transactions(database_path=self.database_path)), before)
+
+        invalid_csv = (
+            "merchant,category,amount\r\n"
+            "Valid row,office,12\r\n"
+            "Invalid row,office,-5\r\n"
+        )
+        status, response, _ = self.request(
+            "POST", "/api/transactions/import", {"csv": invalid_csv}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("row 3", response["error"].lower())
+        self.assertEqual(len(finance.list_transactions(database_path=self.database_path)), before)
+
+        status, bad_headers, _ = self.request(
+            "POST",
+            "/api/transactions/import",
+            {"csv": "merchant,merchant,amount\nOffice,Office,10\n"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("unique", bad_headers["error"])
+
+        status, exported, headers = self.request("GET", "/api/transactions/export")
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", headers["content-type"])
+        self.assertIn("finance-transactions.csv", headers["content-disposition"])
+        self.assertIn(b'"North, Inc."', exported)
+        self.assertIn(b"'=1+1", exported)
+
+        status, round_trip, _ = self.request(
+            "POST",
+            "/api/transactions/import",
+            {"csv": exported.decode("utf-8-sig")},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(round_trip["duplicateImport"])
+
+    def test_import_idempotency_is_stable_when_optional_dates_default_to_today(self):
+        record = {"merchant": "Office", "category": "office", "amount": "25"}
+        first = finance.import_transactions([record], self.database_path)
+
+        class Tomorrow(date):
+            @classmethod
+            def today(cls):
+                return date.today() + timedelta(days=1)
+
+        with patch("finance.date", Tomorrow):
+            second = finance.import_transactions([record], self.database_path)
+
+        self.assertEqual(first["imported"], 1)
+        self.assertTrue(second["duplicateImport"])
+        self.assertEqual(len(finance.list_transactions(database_path=self.database_path)), 1)
+
+    def test_existing_import_history_is_migrated_without_losing_fingerprints(self):
+        old_database = Path(self.temporary_directory.name) / "older.sqlite3"
+        with closing(sqlite3.connect(old_database)) as db:
+            db.execute(
+                """
+                CREATE TABLE import_batches (
+                    fingerprint TEXT PRIMARY KEY,
+                    imported_count INTEGER NOT NULL,
+                    imported_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT INTO import_batches VALUES ('previous-batch', 2, '2026-01-01T00:00:00+00:00')"
+            )
+            db.commit()
+
+        finance.initialize_database(old_database)
+
+        with closing(finance.connect(old_database)) as db:
+            batch = db.execute(
+                "SELECT fingerprint, resolved_fingerprint FROM import_batches"
+            ).fetchone()
+        self.assertEqual(batch["resolved_fingerprint"], "previous-batch")
+
     def test_mcp_lists_tools_executes_review_and_reports_bad_arguments(self):
         initialized = mcp_request(
             {
@@ -140,7 +278,7 @@ class FinanceApplicationTests(unittest.TestCase):
         discovery = mcp_request(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.database_path
         )
-        self.assertEqual(len(discovery["result"]["tools"]), 3)
+        self.assertEqual(len(discovery["result"]["tools"]), 4)
 
         review = mcp_request(
             {
@@ -165,6 +303,27 @@ class FinanceApplicationTests(unittest.TestCase):
         self.assertEqual(invalid["error"]["code"], -32602)
         self.assertIsNone(
             mcp_request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+
+        recorded = mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "record_transaction",
+                    "arguments": {
+                        "merchant": "Customer",
+                        "category": "sales",
+                        "amount": 500,
+                        "kind": "income",
+                    },
+                },
+            },
+            self.database_path,
+        )
+        self.assertEqual(
+            recorded["result"]["structuredContent"]["merchant"], "Customer"
         )
 
     def test_mcp_http_route_negotiates_and_requires_protocol_version(self):
@@ -196,7 +355,7 @@ class FinanceApplicationTests(unittest.TestCase):
             request_headers={"MCP-Protocol-Version": "2025-06-18"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(len(tools["result"]["tools"]), 3)
+        self.assertEqual(len(tools["result"]["tools"]), 4)
         self.assertEqual(headers["MCP-Protocol-Version"], "2025-06-18")
 
     def test_a2a_message_returns_a_retrievable_review_task(self):
@@ -232,6 +391,7 @@ class FinanceApplicationTests(unittest.TestCase):
         status, protocols, _ = self.request("GET", "/api/protocols")
         self.assertEqual(status, 200)
         self.assertEqual(protocols["mcp"]["endpoint"], "http://localhost:8000/mcp")
+        self.assertIn("record_transaction", protocols["mcp"]["tools"])
         status, card, _ = self.request("GET", "/.well-known/agent-card.json")
         self.assertEqual(status, 200)
         self.assertEqual(card["url"], "http://localhost:8000/a2a")

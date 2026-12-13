@@ -41,17 +41,35 @@ async function loadOverview() {
   $("#account-name").textContent = `${overview.accountName} · ${overview.currency}`;
   $("#month-label").textContent = `${overview.month} · posted expenses`;
   $("#budget-period").textContent = overview.month;
+  renderCashflow(overview.monthlyTrend);
 }
 
 async function loadTransactions() {
   const result = await request("/api/transactions?limit=100");
   allTransactions = result.transactions;
+  const selectedCategory = $("#category-filter").value;
+  const categories = [...new Set(allTransactions.map((transaction) => transaction.category))].sort();
+  const categoryFilter = $("#category-filter");
+  categoryFilter.replaceChildren(node("option", "", "All categories"));
+  categoryFilter.options[0].value = "";
+  for (const category of categories) {
+    const option = node("option", "", category.replaceAll("_", " "));
+    option.value = category;
+    categoryFilter.append(option);
+  }
+  categoryFilter.value = categories.includes(selectedCategory) ? selectedCategory : "";
   renderTransactions();
 }
 
 function renderTransactions() {
   const query = $("#search").value.trim().toLowerCase();
-  const transactions = allTransactions.filter((item) => item.merchant.toLowerCase().includes(query));
+  const category = $("#category-filter").value;
+  const status = $("#status-filter").value;
+  const transactions = allTransactions.filter((item) =>
+    (!category || item.category === category)
+    && (!status || item.status === status)
+    && `${item.merchant} ${item.category} ${item.description}`.toLowerCase().includes(query),
+  );
   const body = $("#transactions");
   body.replaceChildren();
 
@@ -75,13 +93,87 @@ function renderTransactions() {
 
       const status = document.createElement("td");
       status.append(node("span", `status-tag ${transaction.status}`, transaction.status));
+      if (transaction.status === "pending") {
+        const postButton = node("button", "post-button", "Mark posted");
+        postButton.type = "button";
+        postButton.dataset.postTransaction = transaction.id;
+        postButton.setAttribute("aria-label", `Mark ${transaction.merchant} as posted`);
+        status.append(postButton);
+      }
       row.append(status);
       const amount = transaction.kind === "expense" ? -transaction.amount : transaction.amount;
       row.append(node("td", "right amount", money.format(amount)));
       body.append(row);
     }
   }
-  $("#table-caption").textContent = `${transactions.length} of ${allTransactions.length} transactions`;
+  $("#table-caption").textContent = `Showing ${transactions.length} of ${allTransactions.length} transactions`;
+}
+
+function renderCashflow(months) {
+  const container = $("#cashflow-chart");
+  container.replaceChildren();
+  if (!Array.isArray(months) || !months.length) {
+    container.append(node("p", "empty-note", "No monthly activity yet. Add transactions to build your cash-flow history."));
+    return;
+  }
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 720 190");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const maximum = Math.max(1, ...months.flatMap((month) => [month.income, month.expenses]));
+  const chartTop = 13;
+  const chartHeight = 137;
+  const baseline = chartTop + chartHeight;
+  for (let index = 0; index < 4; index += 1) {
+    const y = chartTop + (chartHeight / 3) * index;
+    const gridLine = document.createElementNS(namespace, "line");
+    gridLine.setAttribute("x1", "32");
+    gridLine.setAttribute("x2", "710");
+    gridLine.setAttribute("y1", String(y));
+    gridLine.setAttribute("y2", String(y));
+    gridLine.setAttribute("stroke", "#edf1ee");
+    gridLine.setAttribute("stroke-dasharray", "3 5");
+    svg.append(gridLine);
+  }
+
+  const groupWidth = 680 / months.length;
+  months.forEach((month, index) => {
+    const center = 42 + groupWidth * index + groupWidth / 2;
+    for (const [offset, key, color] of [
+      [-14, "income", "#78a889"],
+      [10, "expenses", "#d9a36e"],
+    ]) {
+      const bar = document.createElementNS(namespace, "rect");
+      const height = month[key] > 0 ? Math.max(2, (month[key] / maximum) * chartHeight) : 0;
+      bar.setAttribute("x", String(center + offset));
+      bar.setAttribute("y", String(baseline - height));
+      bar.setAttribute("width", "17");
+      bar.setAttribute("height", String(height));
+      bar.setAttribute("rx", "3");
+      bar.setAttribute("fill", color);
+      bar.setAttribute("opacity", ".92");
+      const title = document.createElementNS(namespace, "title");
+      title.textContent = `${month.month} ${key}: ${money.format(month[key])}`;
+      bar.append(title);
+      svg.append(bar);
+    }
+    const [year, monthNumber] = month.month.split("-").map(Number);
+    const label = document.createElementNS(namespace, "text");
+    label.setAttribute("x", String(center + 4));
+    label.setAttribute("y", "177");
+    label.setAttribute("text-anchor", "middle");
+    label.setAttribute("fill", "#87958c");
+    label.setAttribute("font-size", "10");
+    label.textContent = new Intl.DateTimeFormat("en-US", { month: "short" })
+      .format(new Date(year, monthNumber - 1, 1));
+    svg.append(label);
+  });
+  container.append(svg);
+  const firstMonth = months[0].month;
+  const lastMonth = months[months.length - 1].month;
+  $("#trend-range").textContent = `${firstMonth} — ${lastMonth}`;
 }
 
 async function loadBudgets() {
@@ -98,7 +190,6 @@ async function loadBudgets() {
     list.append(node("p", "empty-note", "Add a budget to track category spending."));
     return;
   }
-
   for (const budget of budgetResponse.budgets) {
     const spent = amounts.get(budget.category);
     const percentage = spent ? spent.utilizationPercent : 0;
@@ -117,6 +208,122 @@ async function loadBudgets() {
     track.append(bar);
     row.append(heading, track);
     list.append(row);
+  }
+}
+
+async function loadWorkflowHistory() {
+  const { workflows } = await request("/api/workflows");
+  const container = $("#workflow-history");
+  container.replaceChildren();
+  if (!workflows.length) {
+    container.append(node("p", "empty-note", "No reviews run yet."));
+    return;
+  }
+  for (const workflow of workflows) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-item";
+    button.dataset.workflowId = workflow.id;
+    const copy = document.createElement("span");
+    copy.append(node("strong", "", new Date(workflow.started_at).toLocaleString()));
+    copy.append(node("small", "", workflow.id.slice(0, 8)));
+    button.append(copy);
+    button.append(node("span", `history-status ${workflow.status}`, workflow.status));
+    container.append(button);
+  }
+}
+
+async function loadOrchestratorStatus() {
+  const status = await request("/api/agent/status");
+  const badge = $("#orchestrator-status");
+  const button = $("#orchestrator-submit");
+  badge.classList.toggle("not-ready", !status.llm.configured);
+  badge.replaceChildren();
+  badge.append(node("i", "", ""));
+  badge.append(document.createTextNode(status.llm.configured ? " LLM READY" : " LLM NOT CONFIGURED"));
+  button.disabled = !status.llm.configured;
+  const mcpNames = ["finance", ...status.mcpServers];
+  const a2aNames = status.a2aAgents;
+  const model = status.llm.configured ? ` · ${status.llm.model}` : "";
+  const connections = [
+    `LLM${model}`,
+    `${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} (${mcpNames.join(", ")})`,
+    `${a2aNames.length} A2A agent${a2aNames.length === 1 ? "" : "s"}${a2aNames.length ? ` (${a2aNames.join(", ")})` : ""}`,
+  ];
+  if (status.configurationErrors.length) connections.push(status.configurationErrors.join(" "));
+  if (!status.llm.configured) connections.push("Set LLM_BASE_URL and LLM_MODEL to enable orchestration.");
+  $("#orchestrator-connections").textContent = connections.join(" · ");
+}
+
+function showOrchestration(run) {
+  const panel = $("#orchestrator-result");
+  panel.replaceChildren();
+  if (run.answer) {
+    const answer = node("p", "orchestrator-answer", run.answer);
+    panel.append(answer);
+  } else if (run.error) {
+    panel.append(node("p", "orchestrator-error", run.error));
+  }
+  if (run.plan.length) {
+    const plan = document.createElement("details");
+    plan.className = "event-trace";
+    plan.open = true;
+    plan.append(node("summary", "", `LLM plan · ${run.plan.length} decisions`));
+    for (const decision of run.plan) {
+      let description = "Coordinator finished evidence gathering.";
+      if (decision.action === "mcp") {
+        description = `Call ${decision.tool} with ${JSON.stringify(decision.arguments || {})}`;
+      } else if (decision.action === "a2a") {
+        description = `Delegate to ${decision.agent}: ${decision.task}`;
+      } else if (decision.reason) {
+        description = decision.reason;
+      }
+      const line = document.createElement("div");
+      line.className = "event";
+      line.append(node("strong", "", decision.action || "decision"));
+      line.append(node("span", "", description));
+      plan.append(line);
+    }
+    panel.append(plan);
+  }
+  const trace = document.createElement("details");
+  trace.className = "event-trace";
+  trace.open = true;
+  trace.append(node("summary", "", `View ${run.events.length} orchestration events`));
+  for (const event of run.events) {
+    const line = document.createElement("div");
+    line.className = `event ${event.status === "failed" ? "failed" : ""}`;
+    line.append(node("strong", "", `${event.agent} · ${event.action} · ${event.target}`));
+    line.append(node("span", "", event.detail));
+    if (event.payload && Object.keys(event.payload).length) {
+      const evidence = document.createElement("pre");
+      evidence.textContent = JSON.stringify(event.payload, null, 2);
+      line.append(evidence);
+    }
+    trace.append(line);
+  }
+  panel.append(trace);
+}
+
+async function loadOrchestratorHistory() {
+  const { runs } = await request("/api/agent/runs");
+  const container = $("#orchestrator-history");
+  container.replaceChildren();
+  if (!runs.length) {
+    container.append(node("p", "empty-note", "No orchestrations yet."));
+    return;
+  }
+  for (const run of runs) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-item";
+    button.dataset.orchestratorRunId = run.id;
+    const copy = document.createElement("span");
+    copy.append(node("strong", "", run.request));
+    copy.append(node("small", "", new Date(run.startedAt).toLocaleString()));
+    button.append(copy);
+    button.append(node("span", `history-status ${run.status}`, run.status));
+    container.append(button);
   }
 }
 
@@ -191,7 +398,7 @@ $("#run-review").addEventListener("click", async (event) => {
   try {
     const workflow = await request("/api/workflows", { method: "POST", body: "{}" });
     showReview(workflow);
-    await Promise.all([loadOverview(), loadBudgets()]);
+    await Promise.all([loadOverview(), loadBudgets(), loadWorkflowHistory()]);
     notify("Finance review completed.");
   } catch (error) {
     notify(error.message, true);
@@ -202,10 +409,97 @@ $("#run-review").addEventListener("click", async (event) => {
 });
 
 $("#search").addEventListener("input", renderTransactions);
+$("#category-filter").addEventListener("change", renderTransactions);
+$("#status-filter").addEventListener("change", renderTransactions);
+$("#transactions").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-post-transaction]");
+  if (!button) return;
+  if (!window.confirm("Mark this transaction as posted? This only updates the ledger; no payment is sent.")) return;
+  button.disabled = true;
+  try {
+    const id = encodeURIComponent(button.dataset.postTransaction);
+    await request(`/api/transactions/${id}/post`, { method: "POST", body: "{}" });
+    await refresh();
+    notify("Transaction marked as posted and recorded in its audit trail.");
+  } catch (error) {
+    button.disabled = false;
+    notify(error.message, true);
+  }
+});
+$("#workflow-history").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-workflow-id]");
+  if (!button) return;
+  try {
+    showReview(await request(`/api/workflows/${encodeURIComponent(button.dataset.workflowId)}`));
+  } catch (error) {
+    notify(error.message, true);
+  }
+});
+$("#orchestrator-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = $("#orchestrator-submit");
+  button.disabled = true;
+  button.textContent = "Agents are working…";
+  try {
+    const run = await request("/api/agent/runs", {
+      method: "POST",
+      body: JSON.stringify({ request: $("#orchestrator-request").value }),
+    });
+    showOrchestration(run);
+    await loadOrchestratorHistory();
+    notify("Orchestration completed.");
+  } catch (error) {
+    notify(error.message, true);
+    await loadOrchestratorHistory().catch((historyError) => {
+      notify(`Could not refresh orchestration history: ${historyError.message}`, true);
+    });
+  } finally {
+    button.textContent = "Run orchestration ✳";
+    button.disabled = $("#orchestrator-status").textContent.includes("NOT CONFIGURED");
+  }
+});
+$("#orchestrator-history").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-orchestrator-run-id]");
+  if (!button) return;
+  try {
+    const id = encodeURIComponent(button.dataset.orchestratorRunId);
+    showOrchestration(await request(`/api/agent/runs/${id}`));
+  } catch (error) {
+    notify(error.message, true);
+  }
+});
+$("#csv-file").addEventListener("change", async (event) => {
+  const [file] = event.target.files;
+  if (!file) return;
+  try {
+    const csv = await file.text();
+    const response = await request("/api/transactions/import", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv" },
+      body: csv,
+    });
+    await refresh();
+    notify(response.duplicateImport
+      ? "This transaction file has already been imported."
+      : `${response.imported} transaction${response.imported === 1 ? "" : "s"} imported.`);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    event.target.value = "";
+  }
+});
 $("#refresh").addEventListener("click", () => refresh().then(() => notify("Finance data refreshed.")).catch((error) => notify(error.message, true)));
 
 async function refresh() {
-  await Promise.all([loadOverview(), loadTransactions(), loadBudgets()]);
+  await Promise.all([
+    loadOverview(),
+    loadTransactions(),
+    loadBudgets(),
+    loadWorkflowHistory(),
+    loadOrchestratorStatus(),
+    loadOrchestratorHistory(),
+  ]);
 }
 
 $("#transaction-form").elements.date.value = new Date().toISOString().slice(0, 10);

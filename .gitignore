@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 venv/
 data/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal

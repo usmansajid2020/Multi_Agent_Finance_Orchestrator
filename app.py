@@ -1,9 +1,12 @@
 """HTTP API, MCP tools, A2A tasks, and the application entry point."""
 
+import csv
+import io
 import json
 import logging
 import mimetypes
 import os
+import re
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import finance
+import orchestrator
 
 
 ROOT = Path(__file__).parent
@@ -20,7 +24,7 @@ MAX_REQUEST_BYTES = 1_000_000
 MCP_PROTOCOL_VERSIONS = {"2025-06-18"}
 AGENT_CARD = {
     "name": "Finance Operations Agent",
-    "description": "Coordinates finance transaction, risk, and budget analysis.",
+    "description": "Provides auditable finance reviews and MCP/A2A interfaces; its operator workspace can coordinate an LLM and configured enterprise agents.",
     "version": "1.0.0",
     "capabilities": {"streaming": False, "pushNotifications": False},
     "defaultInputModes": ["text/plain", "application/json"],
@@ -44,6 +48,28 @@ class ApiError(Exception):
 
 def json_response(status, body):
     return status, body, {"content-type": "application/json; charset=utf-8"}
+
+
+def _is_formula_cell(value):
+    return value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@"))
+
+
+def _export_csv_cell(value):
+    if not isinstance(value, str):
+        return value
+    if value.startswith("'"):
+        return "'" + value
+    return "'" + value if _is_formula_cell(value) else value
+
+
+def _import_csv_cell(value):
+    if not isinstance(value, str):
+        return value
+    if value.startswith("''"):
+        return value[1:]
+    if value.startswith("'") and _is_formula_cell(value[1:]):
+        return value[1:]
+    return value
 
 
 def mcp_response(request_id, result=None, error=None):
@@ -95,6 +121,7 @@ def mcp_request(request, database_path=DATABASE_PATH):
                         "name": "get_cashflow_summary",
                         "description": "Get current account balance and this month's posted income and expenses.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                        "annotations": {"readOnlyHint": True},
                     },
                     {
                         "name": "list_transactions",
@@ -107,11 +134,32 @@ def mcp_request(request, database_path=DATABASE_PATH):
                             },
                             "additionalProperties": False,
                         },
+                        "annotations": {"readOnlyHint": True},
                     },
                     {
                         "name": "run_finance_review",
                         "description": "Run the finance analysis workflow and save its audit trail.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                        "annotations": {"readOnlyHint": False},
+                    },
+                    {
+                        "name": "record_transaction",
+                        "description": "Add an income or expense transaction to the finance ledger.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "merchant": {"type": "string"},
+                                "category": {"type": "string"},
+                                "amount": {"type": "number", "exclusiveMinimum": 0},
+                                "kind": {"type": "string", "enum": ["expense", "income"]},
+                                "status": {"type": "string", "enum": ["posted", "pending"]},
+                                "date": {"type": "string", "format": "date"},
+                                "description": {"type": "string"},
+                            },
+                            "required": ["merchant", "category", "amount"],
+                            "additionalProperties": False,
+                        },
+                        "annotations": {"readOnlyHint": False},
                     },
                 ]
             },
@@ -147,12 +195,27 @@ def mcp_request(request, database_path=DATABASE_PATH):
             if arguments:
                 raise ValueError("run_finance_review takes no arguments.")
             result = finance.run_finance_review(database_path)["result"]
+        elif name == "record_transaction":
+            allowed = {"merchant", "category", "amount", "kind", "status", "date", "description"}
+            if set(arguments) - allowed:
+                raise ValueError("record_transaction received an unsupported field.")
+            result = finance.create_transaction(arguments, database_path)
         else:
             raise ValueError(f"Unknown tool: {name}")
     except ValueError as error:
         return mcp_response(request_id, error={"code": -32602, "message": str(error)})
-    except Exception as error:
-        return mcp_response(request_id, error={"code": -32603, "message": str(error)})
+    except sqlite3.Error:
+        logging.exception("MCP finance tool failed to access the database")
+        return mcp_response(
+            request_id,
+            error={"code": -32603, "message": "The finance database could not complete the tool call."},
+        )
+    except Exception:
+        logging.exception("Unexpected MCP finance tool failure")
+        return mcp_response(
+            request_id,
+            error={"code": -32603, "message": "The finance tool could not complete the request."},
+        )
 
     return mcp_response(
         request_id,
@@ -253,8 +316,90 @@ def handle_request(
     payload = body if isinstance(body, dict) else {}
 
     try:
+        if path == "/api/transactions/export" and method == "GET":
+            output = io.StringIO(newline="")
+            writer = csv.DictWriter(
+                output,
+                fieldnames=["merchant", "category", "kind", "amount", "status", "date", "description"],
+                lineterminator="\r\n",
+            )
+            writer.writeheader()
+            writer.writerows(
+                {
+                    key: _export_csv_cell(value)
+                    for key, value in transaction.items()
+                }
+                for transaction in finance.export_transactions(database_path)
+            )
+            return 200, output.getvalue().encode("utf-8-sig"), {
+                "content-type": "text/csv; charset=utf-8",
+                "content-disposition": 'attachment; filename="finance-transactions.csv"',
+            }
+        transaction_match = re.fullmatch(
+            r"/api/transactions/([a-f0-9-]+)(?:/(post|events))?",
+            path,
+            flags=re.IGNORECASE,
+        )
+        if transaction_match and (transaction_match.group(2) or "").lower() == "post" and method == "POST":
+            transaction_id = transaction_match.group(1)
+            transaction = finance.post_pending_transaction(transaction_id, database_path)
+            return json_response(200, {"transaction": transaction})
+        if transaction_match and (transaction_match.group(2) or "").lower() == "events" and method == "GET":
+            events = finance.list_transaction_events(transaction_match.group(1), database_path)
+            return json_response(200, {"events": events})
+        if path == "/api/transactions/import" and method == "POST":
+            csv_text = body.get("csv") if isinstance(body, dict) else body
+            if not isinstance(csv_text, str) or not csv_text.strip():
+                raise ValueError("Upload a CSV file with transaction rows.")
+            try:
+                reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")), strict=True)
+                required = {"merchant", "category", "amount"}
+                fieldnames = reader.fieldnames or []
+                if (
+                    not fieldnames
+                    or any(not isinstance(name, str) or not name.strip() for name in fieldnames)
+                    or len(set(fieldnames)) != len(fieldnames)
+                ):
+                    raise ValueError("CSV must have unique, non-empty column names.")
+                headers = set(fieldnames)
+                if not required.issubset(headers):
+                    raise ValueError("CSV headers must include merchant, category, and amount.")
+                allowed = required | {"kind", "status", "date", "description"}
+                if headers - allowed:
+                    raise ValueError("CSV has unsupported columns: " + ", ".join(sorted(headers - allowed)))
+                records = []
+                for line_number, row in enumerate(reader, start=2):
+                    if None in row:
+                        raise ValueError(f"CSV row {line_number} has more fields than its header.")
+                    if not any((value or "").strip() for value in row.values()):
+                        continue
+                    records.append(
+                        {
+                            key: _import_csv_cell(value.strip()) if value else value
+                            for key, value in row.items()
+                        }
+                    )
+            except csv.Error as error:
+                raise ValueError(f"Could not read CSV: {error}") from None
+            result = finance.import_transactions(records, database_path)
+            return json_response(200 if result["duplicateImport"] else 201, result)
         if path == "/api/health" and method == "GET":
             return json_response(200, {"status": "ok", "service": "finance-operations"})
+        if path == "/api/agent/status" and method == "GET":
+            return json_response(200, orchestrator.get_capabilities())
+        if path == "/api/agent/runs" and method == "GET":
+            return json_response(200, {"runs": orchestrator.list_runs(database_path)})
+        if path == "/api/agent/runs" and method == "POST":
+            agent_run = orchestrator.run_agent_request(
+                payload.get("request"), database_path
+            )
+            return json_response(201, agent_run)
+        agent_run_match = re.fullmatch(r"/api/agent/runs/([a-f0-9-]+)", path, flags=re.IGNORECASE)
+        if agent_run_match and method == "GET":
+            agent_run = orchestrator.get_run(agent_run_match.group(1), database_path)
+            if not agent_run:
+                raise ApiError(404, "Orchestration run not found.")
+            return json_response(200, agent_run)
         if path == "/api/overview" and method == "GET":
             return json_response(200, finance.get_overview(database_path))
         if path == "/api/transactions" and method == "GET":
@@ -304,12 +449,18 @@ def handle_request(
                             "get_cashflow_summary",
                             "list_transactions",
                             "run_finance_review",
+                            "record_transaction",
                         ],
                     },
                     "a2a": {
                         "endpoint": f"{public_origin}/a2a",
                         "agentCard": f"{public_origin}/.well-known/agent-card.json",
                         "methods": ["message/send", "tasks/get"],
+                    },
+                    "orchestrator": {
+                        "status": "/api/agent/status",
+                        "runs": "/api/agent/runs",
+                        "capabilities": ["LLM planning", "read-only MCP tools", "A2A delegation"],
                     },
                 },
             )
@@ -354,11 +505,20 @@ def handle_request(
         return 200, file_path.read_bytes(), {"content-type": content_type}
     except ValueError as error:
         return json_response(400, {"error": str(error)})
+    except finance.TransactionNotFoundError as error:
+        return json_response(404, {"error": str(error)})
+    except finance.TransactionStateConflictError as error:
+        return json_response(409, {"error": str(error)})
+    except orchestrator.OrchestrationError as error:
+        return json_response(error.status, {"error": str(error)})
     except ApiError as error:
         return json_response(error.status, {"error": str(error)})
     except sqlite3.Error:
         logging.exception("Finance database request failed")
         return json_response(500, {"error": "The finance database could not complete the request."})
+    except Exception:
+        logging.exception("Unexpected finance request failure")
+        return json_response(500, {"error": "The finance service could not complete the request."})
 
 
 class FinanceHandler(BaseHTTPRequestHandler):
@@ -375,11 +535,19 @@ class FinanceHandler(BaseHTTPRequestHandler):
             if size > MAX_REQUEST_BYTES:
                 self._send(*json_response(413, {"error": "Request body exceeds 1 MB."}))
                 return
-            try:
-                body = json.loads(self.rfile.read(size) or b"{}")
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                self._send(*json_response(400, {"error": "Request body must be valid JSON."}))
-                return
+            raw_body = self.rfile.read(size) or b"{}"
+            if self.headers.get_content_type() == "text/csv":
+                try:
+                    body = raw_body.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    self._send(*json_response(400, {"error": "CSV file must use UTF-8 encoding."}))
+                    return
+            else:
+                try:
+                    body = json.loads(raw_body)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    self._send(*json_response(400, {"error": "Request body must be valid JSON."}))
+                    return
 
         host = self.headers.get("Host", "localhost")
         scheme = "https" if getattr(self.server, "is_https", False) else "http"
@@ -406,6 +574,8 @@ class FinanceHandler(BaseHTTPRequestHandler):
             body = json.dumps(body).encode("utf-8")
             if not any(name.lower() == "content-type" for name in (headers or {})):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
         elif body is None:
             body = b""
         self.send_header("Content-Length", str(len(body)))

@@ -54,6 +54,14 @@
         </article>
       </section>
 
+      <section class="panel trend-panel" aria-labelledby="trend-title">
+        <div class="panel-heading">
+          <div><p class="eyebrow">CASH FLOW</p><h2 id="trend-title">Income &amp; expenses</h2></div>
+          <div class="chart-legend"><span><i class="income-key"></i>Income</span><span><i class="expense-key"></i>Expenses</span><span id="trend-range"></span></div>
+        </div>
+        <div id="cashflow-chart" class="cashflow-chart" role="img" aria-label="Six-month cash flow chart"></div>
+      </section>
+
       <section class="columns">
         <article class="panel">
           <div class="panel-heading">
@@ -89,7 +97,14 @@
         <article class="panel ledger-panel" id="ledger">
           <div class="panel-heading ledger-heading">
             <div><p class="eyebrow">RECENT ACTIVITY</p><h2>Transaction ledger</h2></div>
-            <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search merchant" aria-label="Search merchant"></label>
+            <div class="ledger-tools">
+              <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search ledger" aria-label="Search transactions"></label>
+              <select id="category-filter" aria-label="Filter by category"><option value="">All categories</option></select>
+              <select id="status-filter" aria-label="Filter by status"><option value="">All status</option><option value="posted">Posted</option><option value="pending">Pending</option></select>
+              <a class="table-action" href="/api/transactions/export">Export CSV</a>
+              <label class="table-action import-action" for="csv-file">Import CSV</label>
+              <input id="csv-file" class="file-input" type="file" accept=".csv,text/csv">
+            </div>
           </div>
           <div class="table-scroll">
             <table>
@@ -116,8 +131,32 @@
             <div><span class="agent-mark budget-agent">B</span><span><strong>Budget analyst</strong><small>Spend against category limits</small></span></div>
             <div><span class="agent-mark report-agent">✳</span><span><strong>Reporting agent</strong><small>Prioritized review suggestions</small></span></div>
           </div>
+          <div class="history-heading"><h3>Recent reviews</h3><span>Saved audit trails</span></div>
+          <div id="workflow-history" class="workflow-history"><p class="empty-note">No reviews run yet.</p></div>
           <p class="human-note">People make decisions. Agents do not approve or send payments.</p>
         </article>
+      </section>
+
+      <section class="panel orchestrator-panel" aria-labelledby="orchestrator-title">
+        <div class="panel-heading">
+          <div><p class="eyebrow">LLM-DRIVEN COORDINATION</p><h2 id="orchestrator-title">Agent workspace</h2></div>
+          <span id="orchestrator-status" class="ready"><i></i> CHECKING</span>
+        </div>
+        <p class="review-copy">Ask a question. The coordinator can inspect finance data through read-only MCP tools and delegate analysis to configured A2A agents.</p>
+        <p id="orchestrator-connections" class="connection-summary">Checking configured integrations…</p>
+        <form id="orchestrator-form" class="orchestrator-form">
+          <label for="orchestrator-request">What would you like the agents to investigate?</label>
+          <textarea id="orchestrator-request" maxlength="4000" rows="3" placeholder="Compare this month's spending with the budget and ask the procurement agent about unusual supplier costs." required></textarea>
+          <div class="orchestrator-submit">
+            <small>Analysis only. The coordinator cannot post transactions, approve spending, or send payments.</small>
+            <button id="orchestrator-submit" class="primary-button" type="submit" disabled>Run orchestration <span>✳</span></button>
+          </div>
+        </form>
+        <div id="orchestrator-result" class="orchestrator-result" aria-live="polite">
+          <div class="review-empty"><span>✳</span><strong>Ready for a request</strong><small>LLM decisions, tool results, and agent delegations will appear here.</small></div>
+        </div>
+        <div class="history-heading"><h3>Recent orchestrations</h3><span>Saved traces</span></div>
+        <div id="orchestrator-history" class="workflow-history"><p class="empty-note">No orchestrations yet.</p></div>
       </section>
 
       <section class="protocol-strip">
