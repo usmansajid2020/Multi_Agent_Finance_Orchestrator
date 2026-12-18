@@ -1,0 +1,29 @@
+### Health
+GET http://127.0.0.1:8000/api/health/ready
+
+### Overview
+GET http://127.0.0.1:8000/api/overview
+
+### Search and paginate transactions
+GET http://127.0.0.1:8000/api/transactions?search=cloud&limit=20&offset=0
+
+### Settings
+GET http://127.0.0.1:8000/api/settings
+
+### Update review policy
+PUT http://127.0.0.1:8000/api/settings
+Content-Type: application/json
+
+{
+  "currency": "EUR",
+  "largeExpenseThreshold": 750,
+  "budgetWatchPercent": 75,
+  "categoryDriftPercent": 40,
+  "recurringMinimumOccurrences": 3
+}
+
+### Run deterministic review
+POST http://127.0.0.1:8000/api/workflows
+Content-Type: application/json
+
+{}

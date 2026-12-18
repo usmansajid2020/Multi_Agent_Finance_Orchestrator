@@ -1,14 +1,21 @@
 """HTTP API, MCP tools, A2A tasks, and the application entry point."""
 
+import argparse
 import csv
+import hmac
 import io
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
 import sqlite3
+import sys
+import time
+import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +26,10 @@ import orchestrator
 
 ROOT = Path(__file__).parent
 WEB_ROOT = ROOT / "web"
+if not WEB_ROOT.is_dir():
+    _installed_web = Path(sys.prefix) / "share" / "multi-agent-finance-orchestrator" / "web"
+    if _installed_web.is_dir():
+        WEB_ROOT = _installed_web
 DATABASE_PATH = Path(os.environ.get("DATABASE_PATH", finance.DATABASE_PATH))
 MAX_REQUEST_BYTES = 1_000_000
 MCP_PROTOCOL_VERSIONS = {"2025-06-18"}
@@ -44,6 +55,88 @@ class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    ),
+    "Cache-Control": "no-store",
+}
+
+
+def validate_public_origin(value):
+    if not isinstance(value, str) or not value.strip() or any(c.isspace() for c in value):
+        raise ValueError("PUBLIC_URL must be an http(s) origin without a path.")
+    parsed = urlparse(value.strip().rstrip("/"))
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("PUBLIC_URL must be an http(s) origin without credentials or a path.")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError("PUBLIC_URL contains an invalid port.") from None
+    hostname = parsed.hostname
+    if not re.fullmatch(r"[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]", hostname) and ":" not in hostname:
+        raise ValueError("PUBLIC_URL contains an invalid host.")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def validate_host_header(value):
+    if not isinstance(value, str) or not value.strip() or any(c.isspace() for c in value):
+        raise ValueError("Invalid Host header.")
+    host = value.strip()
+    if any(c in host for c in "/\\@?#"):
+        raise ValueError("Invalid Host header.")
+    parsed = urlparse(f"http://{host}")
+    if not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("", "/"):
+        raise ValueError("Invalid Host header.")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError("Invalid Host header.") from None
+    return host
+
+
+def parse_content_length(values):
+    if not values:
+        return 0
+    if len(values) != 1 or not re.fullmatch(r"0|[1-9][0-9]*", values[0].strip()):
+        raise ValueError("Invalid Content-Length.")
+    return int(values[0].strip())
+
+
+def is_loopback_host(host):
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalised_headers(headers):
+    return {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+
+
+def _authorised(headers, api_token):
+    if not api_token:
+        return True
+    supplied = _normalised_headers(headers).get("authorization", "")
+    return hmac.compare_digest(supplied, f"Bearer {api_token}")
 
 
 def json_response(status, body):
@@ -130,7 +223,11 @@ def mcp_request(request, database_path=DATABASE_PATH):
                             "type": "object",
                             "properties": {
                                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                                "offset": {"type": "integer", "minimum": 0},
                                 "category": {"type": "string"},
+                                "status": {"type": "string", "enum": ["posted", "pending"]},
+                                "kind": {"type": "string", "enum": ["expense", "income"]},
+                                "search": {"type": "string", "maxLength": 120},
                             },
                             "additionalProperties": False,
                         },
@@ -182,15 +279,20 @@ def mcp_request(request, database_path=DATABASE_PATH):
                 raise ValueError("get_cashflow_summary takes no arguments.")
             result = finance.get_overview(database_path)
         elif name == "list_transactions":
-            if set(arguments) - {"limit", "category"}:
-                raise ValueError("list_transactions accepts only limit and category.")
+            if set(arguments) - {"limit", "offset", "category", "status", "kind", "search"}:
+                raise ValueError("list_transactions received an unsupported field.")
             limit = arguments.get("limit", 10)
             if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
                 raise ValueError("limit must be an integer from 1 to 50.")
-            category = arguments.get("category")
-            if category is not None and not isinstance(category, str):
-                raise ValueError("category must be a string.")
-            result = finance.list_transactions(limit, category, database_path=database_path)
+            result = finance.search_transactions(
+                limit=limit,
+                offset=arguments.get("offset", 0),
+                category=arguments.get("category"),
+                status=arguments.get("status"),
+                kind=arguments.get("kind"),
+                search=arguments.get("search"),
+                database_path=database_path,
+            )
         elif name == "run_finance_review":
             if arguments:
                 raise ValueError("run_finance_review takes no arguments.")
@@ -308,14 +410,23 @@ def handle_request(
     database_path=DATABASE_PATH,
     public_origin="http://localhost",
     request_headers=None,
+    api_token=None,
 ):
     """Dispatch one HTTP request; kept separate so routes are easy to test."""
     parsed = urlparse(target)
     path = parsed.path
     query = parse_qs(parsed.query)
     payload = body if isinstance(body, dict) else {}
+    public_paths = {
+        "/api/health", "/api/health/live", "/api/health/ready",
+        "/api/protocols", "/.well-known/agent-card.json",
+    }
+    protected = path.startswith("/api/") or path in ("/mcp", "/a2a")
+    if protected and path not in public_paths and not _authorised(request_headers, api_token):
+        return json_response(401, {"error": "A valid bearer token is required."})
 
     try:
+        public_origin = validate_public_origin(public_origin)
         if path == "/api/transactions/export" and method == "GET":
             output = io.StringIO(newline="")
             writer = csv.DictWriter(
@@ -383,8 +494,21 @@ def handle_request(
                 raise ValueError(f"Could not read CSV: {error}") from None
             result = finance.import_transactions(records, database_path)
             return json_response(200 if result["duplicateImport"] else 201, result)
-        if path == "/api/health" and method == "GET":
+        if path in ("/api/health", "/api/health/live") and method == "GET":
             return json_response(200, {"status": "ok", "service": "finance-operations"})
+        if path == "/api/health/ready" and method == "GET":
+            finance.initialize_database(database_path)
+            with closing(finance.connect(database_path)) as db:
+                db.execute("SELECT 1 FROM settings WHERE id = 1").fetchone()
+            return json_response(
+                200, {"status": "ready", "service": "finance-operations", "database": "ok"}
+            )
+        if path == "/api/settings" and method == "GET":
+            return json_response(200, {"settings": finance.get_settings(database_path)})
+        if path == "/api/settings" and method in ("PUT", "PATCH"):
+            return json_response(
+                200, {"settings": finance.update_settings(payload, database_path)}
+            )
         if path == "/api/agent/status" and method == "GET":
             return json_response(200, orchestrator.get_capabilities())
         if path == "/api/agent/runs" and method == "GET":
@@ -408,10 +532,23 @@ def handle_request(
                 limit = int(raw_limit)
             except ValueError:
                 raise ValueError("limit must be an integer from 1 to 100.") from None
-            category = query.get("category", [None])[0]
-            status = query.get("status", [None])[0]
-            rows = finance.list_transactions(limit, category, status, database_path)
-            return json_response(200, {"transactions": rows})
+            raw_offset = query.get("offset", ["0"])[0]
+            try:
+                offset = int(raw_offset)
+            except ValueError:
+                raise ValueError("offset must be a non-negative integer.") from None
+            return json_response(
+                200,
+                finance.search_transactions(
+                    limit=limit,
+                    offset=offset,
+                    category=query.get("category", [None])[0],
+                    status=query.get("status", [None])[0],
+                    kind=query.get("kind", [None])[0],
+                    search=query.get("search", [None])[0],
+                    database_path=database_path,
+                ),
+            )
         if path == "/api/transactions" and method == "POST":
             return json_response(201, {"transaction": finance.create_transaction(payload, database_path)})
         if path == "/api/budgets" and method == "GET":
@@ -521,55 +658,134 @@ def handle_request(
         return json_response(500, {"error": "The finance service could not complete the request."})
 
 
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record):
+        payload = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in ("request_id", "method", "path", "status", "duration_ms"):
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload)
+
+
+def configure_logging():
+    handler = logging.StreamHandler()
+    if os.environ.get("LOG_FORMAT", "text").lower() == "json":
+        handler.setFormatter(JsonLogFormatter())
+    else:
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(), handlers=[handler], force=True)
+
+
 class FinanceHandler(BaseHTTPRequestHandler):
     server_version = "FinanceOperations/1.0"
+    protocol_version = "HTTP/1.1"
 
     def _handle(self):
-        body = None
-        if self.command == "POST":
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send(*json_response(400, {"error": "Invalid Content-Length."}))
-                return
-            if size > MAX_REQUEST_BYTES:
-                self._send(*json_response(413, {"error": "Request body exceeds 1 MB."}))
-                return
-            raw_body = self.rfile.read(size) or b"{}"
-            if self.headers.get_content_type() == "text/csv":
-                try:
-                    body = raw_body.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    self._send(*json_response(400, {"error": "CSV file must use UTF-8 encoding."}))
-                    return
-            else:
-                try:
-                    body = json.loads(raw_body)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    self._send(*json_response(400, {"error": "Request body must be valid JSON."}))
-                    return
-
-        host = self.headers.get("Host", "localhost")
-        scheme = "https" if getattr(self.server, "is_https", False) else "http"
-        origin = os.environ.get("PUBLIC_URL", f"{scheme}://{host}").rstrip("/")
-        response = handle_request(
-            self.command,
-            self.path,
-            body,
-            DATABASE_PATH,
-            public_origin=origin,
-            request_headers={
-                "MCP-Protocol-Version": self.headers.get("MCP-Protocol-Version", "")
-            },
+        started = time.monotonic()
+        supplied_id = self.headers.get("X-Request-ID", "")
+        self.request_id = (
+            supplied_id if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", supplied_id)
+            else str(uuid.uuid4())
         )
-        self._send(*response)
+        status = 500
+        try:
+            body = None
+            if self.command in ("POST", "PUT", "PATCH"):
+                if self.headers.get("Transfer-Encoding"):
+                    status, response_body, headers = json_response(
+                        400, {"error": "Transfer-Encoding is not supported."}
+                    )
+                    self._send(status, response_body, headers)
+                    return
+                try:
+                    size = parse_content_length(self.headers.get_all("Content-Length") or [])
+                except ValueError:
+                    status, response_body, headers = json_response(
+                        400, {"error": "Invalid Content-Length."}
+                    )
+                    self._send(status, response_body, headers)
+                    return
+                if size > MAX_REQUEST_BYTES:
+                    status, response_body, headers = json_response(
+                        413, {"error": "Request body exceeds 1 MB."}
+                    )
+                    self._send(status, response_body, headers)
+                    return
+                raw_body = self.rfile.read(size) if size else b"{}"
+                if len(raw_body) != size:
+                    status, response_body, headers = json_response(
+                        400, {"error": "Request body ended before Content-Length bytes."}
+                    )
+                    self._send(status, response_body, headers)
+                    return
+                if self.headers.get_content_type() == "text/csv":
+                    try:
+                        body = raw_body.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        status, response_body, headers = json_response(
+                            400, {"error": "CSV file must use UTF-8 encoding."}
+                        )
+                        self._send(status, response_body, headers)
+                        return
+                else:
+                    try:
+                        body = json.loads(raw_body)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        status, response_body, headers = json_response(
+                            400, {"error": "Request body must be valid JSON."}
+                        )
+                        self._send(status, response_body, headers)
+                        return
+            try:
+                host = validate_host_header(self.headers.get("Host", "localhost"))
+                scheme = "https" if getattr(self.server, "is_https", False) else "http"
+                origin = validate_public_origin(
+                    os.environ.get("PUBLIC_URL", f"{scheme}://{host}")
+                )
+            except ValueError as error:
+                status, response_body, headers = json_response(400, {"error": str(error)})
+                self._send(status, response_body, headers)
+                return
+            status, response_body, headers = handle_request(
+                self.command,
+                self.path,
+                body,
+                getattr(self.server, "database_path", DATABASE_PATH),
+                public_origin=origin,
+                request_headers={
+                    "MCP-Protocol-Version": self.headers.get("MCP-Protocol-Version", ""),
+                    "Authorization": self.headers.get("Authorization", ""),
+                },
+                api_token=getattr(self.server, "api_token", None),
+            )
+            self._send(status, response_body, headers)
+        finally:
+            logging.getLogger("finance.http").info(
+                "request completed",
+                extra={
+                    "request_id": getattr(self, "request_id", ""),
+                    "method": self.command,
+                    "path": urlparse(self.path).path,
+                    "status": status,
+                    "duration_ms": round((time.monotonic() - started) * 1000, 2),
+                },
+            )
 
     def _send(self, status, body, headers=None):
         self.send_response(status)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        for name, value in (headers or {}).items():
+        for name, value in SECURITY_HEADERS.items():
             self.send_header(name, value)
+        self.send_header("X-Request-ID", getattr(self, "request_id", str(uuid.uuid4())))
+        for name, value in (headers or {}).items():
+            if name.lower() not in {key.lower() for key in SECURITY_HEADERS}:
+                self.send_header(name, value)
         if isinstance(body, dict):
             body = json.dumps(body).encode("utf-8")
             if not any(name.lower() == "content-type" for name in (headers or {})):
@@ -589,16 +805,57 @@ class FinanceHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle()
 
+    def do_PUT(self):
+        self._handle()
+
+    def do_PATCH(self):
+        self._handle()
+
+    def do_HEAD(self):
+        self._handle()
+
     def log_message(self, format_string, *args):
-        print(f"{self.address_string()} - {format_string % args}")
+        logging.getLogger("finance.http").debug(format_string % args)
 
 
-def main():
-    finance.initialize_database(DATABASE_PATH)
-    host = os.environ.get("HOST", "127.0.0.1")
-    port = int(os.environ.get("PORT", "8000"))
-    server = ThreadingHTTPServer((host, port), FinanceHandler)
-    print(f"Finance Operations is ready at http://{host}:{port}")
+def _env_bool(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the finance operations application.")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    parser.add_argument("--database", default=os.environ.get("DATABASE_PATH", str(DATABASE_PATH)))
+    parser.add_argument("--demo", action="store_true", help="Seed demo data if the database is empty, then run.")
+    parser.add_argument("--seed-demo", action="store_true", help="Seed demo data if empty and exit.")
+    args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be from 0 to 65535")
+    configure_logging()
+    database_path = Path(args.database)
+    finance.initialize_database(database_path)
+    currency = os.environ.get("CURRENCY")
+    if currency:
+        finance.update_settings({"currency": currency}, database_path)
+    if args.demo or args.seed_demo or _env_bool("DEMO_MODE"):
+        result = finance.seed_demo_data(database_path)
+        logging.info("Demo seed result: %s", result)
+        if args.seed_demo:
+            return 0
+    api_token = os.environ.get("FINANCE_API_TOKEN") or None
+    if not is_loopback_host(args.host) and not api_token and not _env_bool("ALLOW_INSECURE_NETWORK"):
+        parser.error(
+            "Refusing non-loopback bind without FINANCE_API_TOKEN. "
+            "Set a token, bind to loopback, or explicitly set ALLOW_INSECURE_NETWORK=1 "
+            "behind a trusted proxy."
+        )
+    if os.environ.get("PUBLIC_URL"):
+        validate_public_origin(os.environ["PUBLIC_URL"])
+    server = ThreadingHTTPServer((args.host, args.port), FinanceHandler)
+    server.database_path = database_path
+    server.api_token = api_token
+    print(f"Finance Operations is ready at http://{args.host}:{server.server_address[1]}")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
@@ -606,7 +863,8 @@ def main():
         print("\nStopping Finance Operations.")
     finally:
         server.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

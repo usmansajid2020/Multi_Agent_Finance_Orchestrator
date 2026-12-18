@@ -1,0 +1,19 @@
+services:
+  finance:
+    build: .
+    # Published only on loopback. Set FINANCE_API_TOKEN before exposing it elsewhere.
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      CURRENCY: ${CURRENCY:-EUR}
+      DEMO_MODE: ${DEMO_MODE:-0}
+      FINANCE_API_TOKEN: ${FINANCE_API_TOKEN:-}
+      # Safe here only because the published port above is loopback-only.
+      ALLOW_INSECURE_NETWORK: "1"
+      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:8000}
+    volumes:
+      - finance-data:/data
+    restart: unless-stopped
+
+volumes:
+  finance-data:

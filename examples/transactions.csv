@@ -1,0 +1,5 @@
+merchant,category,kind,amount,status,date,description
+Northwind Consulting,sales,income,8500.00,posted,,Monthly retainer
+Cloudhost,software,expense,100.00,posted,,Hosting subscription
+Metro Office,office,expense,180.00,posted,,Office supplies
+Rail Travel,travel,expense,240.00,pending,,Client visit
