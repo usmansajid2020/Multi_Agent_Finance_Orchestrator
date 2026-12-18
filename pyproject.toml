@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multi-agent-finance-orchestrator"
+version = "1.1.0"
+description = "Auditable finance operations with deterministic reviews, REST, MCP and A2A interfaces"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+finance-orchestrator = "app:main"
+
+[tool.setuptools]
+py-modules = ["app", "finance", "orchestrator"]
+
+[tool.setuptools.data-files]
+"share/multi-agent-finance-orchestrator/web" = ["web/index.html", "web/app.js", "web/styles.css"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

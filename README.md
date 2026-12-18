@@ -2,36 +2,79 @@
 
 A finance operations application for tracking income and expenses, managing monthly category budgets, and coordinating finance analysis with an LLM, MCP tools, and enterprise agents over A2A. A browser dashboard, JSON API, local finance tools, and saved orchestration traces use the same SQLite records.
 
-## Run it
+## Quickstart
 
-**Requirements:** Python 3.10 or newer. The application uses only Python's standard library.
+**Requirements:** Python 3.10 or newer. The runtime uses only Python's standard library.
 
-```powershell
-python app.py
+Try the deterministic demo ledger (seeded only when the database is empty):
+
+```bash
+# macOS / Linux
+python3 app.py --demo
 ```
 
-On Windows, if `python` is not on `PATH`, run the installed interpreter directly:
-
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" app.py
+# Windows PowerShell
+py app.py --demo
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The database is created automatically at `data/finance.sqlite3`. Override its location and the listen address with environment variables:
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The demo includes income,
+recurring software spend, a category increase, possible duplicates, a large
+expense, budgets, and a pending transaction. To seed without starting the server:
+
+```bash
+python3 app.py --seed-demo
+```
+
+For an empty ledger, omit `--demo`. The database is created at
+`data/finance.sqlite3` by default.
+
+```bash
+HOST=127.0.0.1 PORT=8000 DATABASE_PATH=./data/finance.sqlite3 CURRENCY=EUR python3 app.py
+```
 
 ```powershell
-$env:DATABASE_PATH = ".\data\finance.sqlite3"
 $env:HOST = "127.0.0.1"
 $env:PORT = "8000"
-python app.py
+$env:DATABASE_PATH = ".\data\finance.sqlite3"
+$env:CURRENCY = "EUR"
+py app.py
 ```
 
 Run the tests:
 
-```powershell
-python -m unittest discover -s tests -v
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
-There are no packages to install.
+There are no runtime packages to install. You can also install the console
+entry point from a checkout with `python3 -m pip install .`, then run
+`finance-orchestrator --demo`.
+
+### Docker
+
+```bash
+docker compose up --build
+```
+
+Compose publishes the dashboard only on `127.0.0.1:8000` and stores SQLite data
+in a named volume. Set `DEMO_MODE=1` for demo data or `FINANCE_API_TOKEN` to
+require a bearer token for API, MCP, and A2A routes.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    User["Browser dashboard"] --> HTTP["app.py<br/>REST · MCP · A2A · security headers"]
+    API["API clients"] --> HTTP
+    HTTP --> Finance["finance.py<br/>ledger · budgets · deterministic review"]
+    HTTP --> Orchestrator["orchestrator.py<br/>LLM planning · validation · traces"]
+    Finance --> DB[("SQLite<br/>integer cents · audit events")]
+    Orchestrator --> DB
+    Orchestrator --> LLM["OpenAI-compatible LLM"]
+    Orchestrator --> MCP["Read-only MCP tools"]
+    Orchestrator --> A2A["A2A agents"]
+```
 
 ## How it works
 
@@ -41,7 +84,16 @@ There are no packages to install.
 4. The finance review remains an explainable, deterministic workflow: transaction totals, risk checks, budget comparison, and a report. Every step is saved with evidence.
 5. In the Agent workspace, an LLM chooses the next action from discovered, read-only MCP tools and configured A2A agents. It receives each result before choosing another action, then synthesizes an answer. Decisions, delegations, results, and failures are saved and can be reopened.
 
-The deterministic analysts use explicit rules: a large expense is at least $1,000, and a possible duplicate has the same merchant, amount, and date as another posted expense. Budget status is based on posted expense amounts divided by the monthly limit: below 80% is on track, 80–99% needs watching, and 100% or above is over budget. These flags request human review; they do not prove wrongdoing or authorize payments.
+The deterministic analysts use explicit, configurable rules. Defaults flag a
+large expense at or above 1,000 currency units, possible duplicates with the
+same normalised merchant, amount, and date, recurring merchant/category/amount
+patterns across months, and category spend at least 50% above its previous
+three-month average. Budget status uses exact posted spend divided by the
+monthly limit: below the configured watch threshold (80% by default) is on
+track, at or above it needs watching, and 100% or above is over budget. Each
+budget also includes a clearly labelled linear month-end projection based on
+elapsed days. These flags request human review; they do not prove wrongdoing
+or authorize payments.
 
 ## LLM and enterprise agent orchestration
 
@@ -75,16 +127,42 @@ $env:A2A_AGENTS = '[{"name":"procurement","card_url":"https://agents.example.com
 
 The status endpoint `/api/agent/status` reports the configured model name and integration names, not credentials. The workspace shows the available connections and whether the model is configured. Orchestration runs are available at `POST /api/agent/runs`, `GET /api/agent/runs`, and `GET /api/agent/runs/{id}`. Each trace records the user request, LLM decisions, MCP/A2A targets, results, failures, and final answer. Responses are time-bounded, limited to 1 MB, and the coordinator cannot select MCP tools that are not marked read-only. This is analysis support, not an approval or payment system.
 
-Requests and retrieved evidence are sent to the configured LLM and selected external agents. Do not connect this application to services or send records that are not approved for those providers. The app binds to localhost by default and has no authentication; protect the database and integrations before deployment.
+Requests and retrieved evidence are sent to the configured LLM and selected external agents. Do not connect this application to services or send records that are not approved for those providers. The app binds to localhost by default; set `FINANCE_API_TOKEN` and protect the database and integrations before network deployment.
 
 Money is stored as integer cents. Monthly totals use the current calendar month, and the balance reflects all posted income and expenses since the ledger began. To record opening funds, add an income transaction. Pending transactions are not included in the balance or spend totals; marking one posted updates its balance impact and creates a transaction audit event. It does not send money.
+
+## Configuration
+
+See [`.env.example`](.env.example) for a copyable starting point. The application
+reads environment variables directly; it does not load `.env` files itself.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Listen address |
+| `DATABASE_PATH` | `data/finance.sqlite3` | SQLite database location |
+| `CURRENCY` | stored setting (`USD` initially) | Three-letter ISO currency applied at startup |
+| `DEMO_MODE` | off | Seed demo data when the database is empty |
+| `FINANCE_API_TOKEN` | unset | Require `Authorization: Bearer …` for protected routes |
+| `PUBLIC_URL` | request origin | Validated public origin used in protocol discovery |
+| `LOG_FORMAT` / `LOG_LEVEL` | `text` / `INFO` | `json` enables structured request logs with request IDs |
+| `ALLOW_INSECURE_NETWORK` | off | Explicit trusted-proxy override for non-loopback binds without a token |
+| `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY` | unset | OpenAI-compatible orchestrator model |
+| `MCP_SERVERS` / `A2A_AGENTS` | `[]` | JSON integration configuration; credentials referenced by env-var name |
+
+Currency and review thresholds can also be changed at runtime:
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/settings \
+  -H 'Content-Type: application/json' \
+  -d '{"currency":"EUR","largeExpenseThreshold":750,"budgetWatchPercent":75}'
+```
 
 ## Interfaces
 
 | Interface | Routes | Purpose |
 | --- | --- | --- |
 | Web application | `/` | Manage a ledger, set category budgets, and review findings |
-| REST API | `/api/overview`, `/api/transactions`, `/api/budgets`, `/api/workflows` | Integrate finance records and reviews with other services |
+| REST API | `/api/overview`, `/api/transactions`, `/api/budgets`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
 | LLM orchestrator | `/api/agent/status`, `/api/agent/runs` | Plan read-only MCP calls, delegate to A2A agents, and inspect persisted traces |
 | Ledger operations | `/api/transactions/import`, `/api/transactions/export`, `/api/transactions/{id}/post`, `/api/transactions/{id}/events` | Import/export statements and reconcile pending transactions |
 | MCP | `POST /mcp` | JSON-RPC `initialize`, `tools/list`, and `tools/call` (2025-06-18) |
@@ -92,11 +170,27 @@ Money is stored as integer cents. Monthly totals use the current calendar month,
 
 `GET /api/protocols` lists the MCP, A2A, and orchestrator endpoints. MCP exposes `get_cashflow_summary`, `list_transactions`, `record_transaction`, and `run_finance_review`; clients negotiate protocol version `2025-06-18` during `initialize` and send the returned `MCP-Protocol-Version` header on later requests. A2A accepts `message/send` and `tasks/get` JSON-RPC requests. The inbound finance A2A skill runs the deterministic finance review; the outbound enterprise-agent delegation is performed by the LLM orchestrator.
 
+Transaction listing supports server-side `search`, `category`, `status`, and
+`kind` filters with `limit`/`offset` pagination. Responses include `total` and
+`nextOffset`. Health routes are `/api/health/live` for liveness and
+`/api/health/ready` for database readiness.
+
 The ledger supports CSV import and export at `POST /api/transactions/import` and `GET /api/transactions/export`. CSV imports require `merchant`, `category`, and `amount` columns; `kind`, `status`, `date`, and `description` are optional. Imports validate the entire file before writing, so a bad row cannot leave a partial import. Re-importing the same set of transactions is detected and skipped to prevent accidentally duplicating a statement. Files may contain up to 500 records. Exports escape spreadsheet formula cells while preserving their values when imported back. The dashboard plots six months of posted income and expenses, filters the ledger by category and status, and lets you reopen saved review traces.
 
 Pending transactions can be marked posted from the ledger or with `POST /api/transactions/{id}/post`. The change is conditional, rejects future-dated transactions, affects the balance only once, and records the before/after status in the audit trail. Read that trail with `GET /api/transactions/{id}/events`.
 
 Example REST requests:
+
+```bash
+curl http://127.0.0.1:8000/api/overview
+curl 'http://127.0.0.1:8000/api/transactions?search=cloud&limit=20&offset=0'
+curl -X POST http://127.0.0.1:8000/api/workflows \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+More requests are in [`examples/api.http`](examples/api.http), and
+[`examples/transactions.csv`](examples/transactions.csv) can be imported from
+the dashboard. PowerShell equivalents:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/api/overview
@@ -138,12 +232,32 @@ web/
   index.html         Dashboard structure and transaction/budget forms
   app.js             Browser requests and display updates
   styles.css         Responsive visual styles
+examples/           Sample CSV and HTTP requests
 tests/
   test_app.py        Storage, reconciliation, CSV, analysis, MCP, and inbound A2A tests
+  test_improvements.py
+                     Settings, demo data, search, forecasts, auth, and HTTP hardening
   test_orchestrator.py
                      LLM planning, read-only MCP, outbound A2A, config, and audit tests
 ```
 
-## Operational notes
+## Operational notes and troubleshooting
 
-The application binds to `127.0.0.1` by default and has no authentication. Before sharing it on a network or using real financial records, add authenticated users, access control, backups, audit retention, and protected deployment behind HTTPS. The current analysis is deterministic decision support, not accounting advice, an approval system, or a payment processor.
+The application binds to `127.0.0.1` by default. A non-loopback bind is refused
+unless `FINANCE_API_TOKEN` is set or `ALLOW_INSECURE_NETWORK=1` is explicitly
+used behind a trusted proxy. Responses include security headers and an
+`X-Request-ID`; set `LOG_FORMAT=json` for structured logs. Before sharing the
+service or using real financial records, add HTTPS, authenticated users/access
+control, backups, audit retention, and protected deployment. See
+[`SECURITY.md`](SECURITY.md).
+
+Common issues:
+
+- **Port already in use:** choose another port, for example `PORT=8001 python3 app.py`.
+- **Demo data did not appear:** seeding is intentionally skipped when transactions already exist. Use a new `DATABASE_PATH` for a separate demo database.
+- **401 responses:** `FINANCE_API_TOKEN` is set; send `Authorization: Bearer <token>`. The dashboard prompts once per browser session.
+- **Agent workspace unavailable:** configure `LLM_BASE_URL` and `LLM_MODEL`; deterministic reviews work without an LLM.
+- **Protocol URLs show the wrong host:** set `PUBLIC_URL` to the exact public origin, without a path.
+
+The current analysis is deterministic decision support, not accounting advice, an
+approval system, or a payment processor.

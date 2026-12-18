@@ -1,7 +1,9 @@
 """SQLite storage and plain, explainable finance-analysis agents."""
 
-import json
+import calendar
 import hashlib
+import json
+import re
 import sqlite3
 import uuid
 from contextlib import closing
@@ -13,6 +15,14 @@ from pathlib import Path
 DATABASE_PATH = Path(__file__).parent / "data" / "finance.sqlite3"
 LARGE_EXPENSE_CENTS = 100_000
 MAX_AMOUNT_CENTS = 9_000_000_000_000_000_000
+DEFAULT_SETTINGS = {
+    "accountName": "Operating account",
+    "currency": "USD",
+    "largeExpenseThreshold": 1000,
+    "budgetWatchPercent": 80,
+    "categoryDriftPercent": 50,
+    "recurringMinimumOccurrences": 3,
+}
 
 
 class TransactionNotFoundError(Exception):
@@ -42,7 +52,11 @@ def initialize_database(database_path=DATABASE_PATH):
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 account_name TEXT NOT NULL,
                 opening_balance_cents INTEGER NOT NULL DEFAULT 0,
-                currency TEXT NOT NULL DEFAULT 'USD'
+                currency TEXT NOT NULL DEFAULT 'USD',
+                large_expense_cents INTEGER NOT NULL DEFAULT 100000,
+                budget_watch_percent REAL NOT NULL DEFAULT 80,
+                category_drift_percent REAL NOT NULL DEFAULT 50,
+                recurring_minimum_occurrences INTEGER NOT NULL DEFAULT 3
             );
 
             CREATE TABLE IF NOT EXISTS transactions (
@@ -134,6 +148,17 @@ def initialize_database(database_path=DATABASE_PATH):
             VALUES (1, 'Operating account', 0, 'USD');
             """
         )
+        settings_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(settings)").fetchall()
+        }
+        for column, definition in {
+            "large_expense_cents": "INTEGER NOT NULL DEFAULT 100000",
+            "budget_watch_percent": "REAL NOT NULL DEFAULT 80",
+            "category_drift_percent": "REAL NOT NULL DEFAULT 50",
+            "recurring_minimum_occurrences": "INTEGER NOT NULL DEFAULT 3",
+        }.items():
+            if column not in settings_columns:
+                db.execute(f"ALTER TABLE settings ADD COLUMN {column} {definition}")
         import_columns = {
             row["name"] for row in db.execute("PRAGMA table_info(import_batches)").fetchall()
         }
@@ -176,6 +201,77 @@ def _validate_text(value, label, maximum):
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum:
         raise ValueError(f"{label} must contain between 1 and {maximum} characters.")
     return value.strip()
+
+
+def _settings_from_row(row):
+    if row is None:
+        return dict(DEFAULT_SETTINGS)
+    return {
+        "accountName": row["account_name"],
+        "currency": row["currency"],
+        "largeExpenseThreshold": cents_to_money(row["large_expense_cents"]),
+        "budgetWatchPercent": row["budget_watch_percent"],
+        "categoryDriftPercent": row["category_drift_percent"],
+        "recurringMinimumOccurrences": row["recurring_minimum_occurrences"],
+    }
+
+
+def get_settings(database_path=DATABASE_PATH):
+    initialize_database(database_path)
+    with closing(connect(database_path)) as db:
+        row = db.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+    return _settings_from_row(row)
+
+
+def _validate_percent(value, label, maximum=1000):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number.")
+    value = float(value)
+    if not 0 < value <= maximum:
+        raise ValueError(f"{label} must be greater than 0 and at most {maximum}.")
+    return value
+
+
+def update_settings(data, database_path=DATABASE_PATH):
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Settings must be a non-empty JSON object.")
+    allowed = set(DEFAULT_SETTINGS)
+    if set(data) - allowed:
+        raise ValueError("Settings contain unsupported fields.")
+    current = get_settings(database_path)
+    merged = {**current, **data}
+    account_name = _validate_text(merged["accountName"], "Account name", 80)
+    currency = merged["currency"]
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency.strip()):
+        raise ValueError("Currency must be a three-letter ISO 4217 code.")
+    large_expense_cents = money_to_cents(merged["largeExpenseThreshold"])
+    budget_watch = _validate_percent(merged["budgetWatchPercent"], "Budget watch percent", 100)
+    category_drift = _validate_percent(
+        merged["categoryDriftPercent"], "Category drift percent"
+    )
+    recurring = merged["recurringMinimumOccurrences"]
+    if isinstance(recurring, bool) or not isinstance(recurring, int) or not 2 <= recurring <= 24:
+        raise ValueError("Recurring minimum occurrences must be an integer from 2 to 24.")
+    with closing(connect(database_path)) as db:
+        db.execute(
+            """
+            UPDATE settings
+            SET account_name = ?, currency = ?, large_expense_cents = ?,
+                budget_watch_percent = ?, category_drift_percent = ?,
+                recurring_minimum_occurrences = ?
+            WHERE id = 1
+            """,
+            (
+                account_name,
+                currency.strip().upper(),
+                large_expense_cents,
+                budget_watch,
+                category_drift,
+                recurring,
+            ),
+        )
+        db.commit()
+    return get_settings(database_path)
 
 
 def _validate_date(value):
@@ -368,34 +464,72 @@ def export_transactions(database_path=DATABASE_PATH):
     ]
 
 
-def list_transactions(limit=50, category=None, status=None, database_path=DATABASE_PATH):
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
-        raise ValueError("limit must be an integer from 1 to 100.")
+def _transaction_filters(category=None, status=None, kind=None, search=None):
     if category is not None and not isinstance(category, str):
         raise ValueError("Category must be a string.")
     if status is not None and status not in ("posted", "pending"):
         raise ValueError("Status must be posted or pending.")
-
-    conditions = []
-    parameters = []
+    if kind is not None and kind not in ("expense", "income"):
+        raise ValueError("Type must be expense or income.")
+    if search is not None and (not isinstance(search, str) or len(search) > 120):
+        raise ValueError("Search must be a string of at most 120 characters.")
+    conditions, parameters = [], []
     if category:
         conditions.append("category = ?")
-        parameters.append(category.lower().replace(" ", "_"))
+        parameters.append(category.strip().lower().replace(" ", "_"))
     if status:
         conditions.append("status = ?")
         parameters.append(status)
+    if kind:
+        conditions.append("kind = ?")
+        parameters.append(kind)
+    if search and search.strip():
+        escaped = search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        conditions.append(
+            "(lower(merchant) LIKE ? ESCAPE '\\' OR lower(category) LIKE ? ESCAPE '\\' "
+            "OR lower(description) LIKE ? ESCAPE '\\')"
+        )
+        parameters.extend([pattern, pattern, pattern])
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    return where, parameters
 
+
+def list_transactions(limit=50, category=None, status=None, database_path=DATABASE_PATH,
+                      offset=0, kind=None, search=None):
+    return search_transactions(
+        limit=limit, offset=offset, category=category, status=status,
+        kind=kind, search=search, database_path=database_path,
+    )["transactions"]
+
+
+def search_transactions(limit=50, offset=0, category=None, status=None, kind=None,
+                        search=None, database_path=DATABASE_PATH):
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer from 1 to 100.")
+    if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= 1_000_000:
+        raise ValueError("offset must be an integer from 0 to 1000000.")
+    where, parameters = _transaction_filters(category, status, kind, search)
     with closing(connect(database_path)) as db:
+        total = db.execute(
+            f"SELECT COUNT(*) AS count FROM transactions {where}", parameters
+        ).fetchone()["count"]
         rows = db.execute(
             f"""
             SELECT id, merchant, category, kind, amount_cents, status, description, occurred_on
             FROM transactions {where}
-            ORDER BY occurred_on DESC, created_at DESC LIMIT ?
+            ORDER BY occurred_on DESC, created_at DESC, id DESC LIMIT ? OFFSET ?
             """,
-            (*parameters, limit),
+            (*parameters, limit, offset),
         ).fetchall()
-    return [transaction_from_row(row) for row in rows]
+    next_offset = offset + len(rows)
+    return {
+        "transactions": [transaction_from_row(row) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "nextOffset": next_offset if next_offset < total else None,
+    }
 
 
 def transaction_from_row(row):
@@ -501,6 +635,61 @@ def upsert_budget(category, amount, database_path=DATABASE_PATH):
     return {"category": category, "limit": cents_to_money(limit_cents)}
 
 
+def _month_offset(today, offset, day):
+    month_index = today.year * 12 + today.month - 1 + offset
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
+def seed_demo_data(database_path=DATABASE_PATH, today=None):
+    """Seed a deterministic, relative-date demo ledger into an empty database."""
+    today = today or date.today()
+    initialize_database(database_path)
+    with closing(connect(database_path)) as db:
+        existing = db.execute("SELECT COUNT(*) AS count FROM transactions").fetchone()["count"]
+    if existing:
+        return {"seeded": False, "transactions": 0, "reason": "database is not empty"}
+
+    def on(offset, day):
+        return _month_offset(today, offset, min(day, today.day) if offset == 0 else day).isoformat()
+
+    records = []
+    for offset in (-3, -2, -1, 0):
+        records.extend(
+            [
+                {"merchant": "Northwind Consulting", "category": "sales", "kind": "income",
+                 "amount": "8500.00", "date": on(offset, 2), "description": "Monthly retainer"},
+                {"merchant": "Cloudhost", "category": "software", "amount": "100.00",
+                 "date": on(offset, 3), "description": "Hosting subscription"},
+                {"merchant": "Metro Office", "category": "office", "amount": "180.00",
+                 "date": on(offset, 6), "description": "Office supplies"},
+            ]
+        )
+    records.extend(
+        [
+            {"merchant": "Cloudhost", "category": "software", "amount": "320.00",
+             "date": on(0, 4), "description": "Additional production capacity"},
+            {"merchant": "Office Supply Co", "category": "office", "amount": "450.00",
+             "date": on(0, 5), "description": "Equipment order"},
+            {"merchant": "office supply co", "category": "office", "amount": "450.00",
+             "date": on(0, 5), "description": "Equipment order"},
+            {"merchant": "Design Studio", "category": "services", "amount": "1450.00",
+             "date": on(0, 8), "description": "Brand and dashboard design"},
+            {"merchant": "Rail Travel", "category": "travel", "amount": "240.00",
+             "status": "pending", "date": (today + timedelta(days=2)).isoformat(),
+             "description": "Client visit"},
+        ]
+    )
+    for record in records:
+        create_transaction(record, database_path)
+    for category, limit in {
+        "office": "1000.00", "software": "500.00", "services": "1200.00", "travel": "600.00"
+    }.items():
+        upsert_budget(category, limit, database_path)
+    return {"seeded": True, "transactions": len(records), "budgets": 4}
+
+
 def get_overview(database_path=DATABASE_PATH):
     month = date.today().strftime("%Y-%m")
     first_month = date.today().replace(day=1)
@@ -583,7 +772,7 @@ def get_overview(database_path=DATABASE_PATH):
         trend_month = (trend_month.replace(day=28) + timedelta(days=4)).replace(day=1)
     budget_utilization = []
     for row in budget_rows:
-        utilization = round(row["spent_cents"] * 100 / row["limit_cents"])
+        utilization = round(row["spent_cents"] * 100 / row["limit_cents"], 1)
         budget_utilization.append(
             {
                 "category": row["category"],
@@ -663,7 +852,9 @@ def _transaction_agent(db, month):
     }
 
 
-def _risk_agent(db, month):
+def _risk_agent(db, month, settings=None, today=None):
+    settings = settings or DEFAULT_SETTINGS
+    today = today or date.today()
     large = db.execute(
         """
         SELECT id, merchant, amount_cents, occurred_on
@@ -672,7 +863,7 @@ def _risk_agent(db, month):
           AND amount_cents >= ? AND substr(occurred_on, 1, 7) = ?
         ORDER BY amount_cents DESC
         """,
-        (LARGE_EXPENSE_CENTS, month),
+        (money_to_cents(settings["largeExpenseThreshold"]), month),
     ).fetchall()
     duplicates = db.execute(
         """
@@ -680,7 +871,7 @@ def _risk_agent(db, month):
                a.amount_cents, a.occurred_on
         FROM transactions AS a
         JOIN transactions AS b
-          ON a.id < b.id AND a.merchant = b.merchant
+          ON a.id < b.id AND lower(trim(a.merchant)) = lower(trim(b.merchant))
           AND a.amount_cents = b.amount_cents AND a.occurred_on = b.occurred_on
         WHERE a.status = 'posted' AND b.status = 'posted'
           AND a.kind = 'expense' AND b.kind = 'expense'
@@ -688,6 +879,62 @@ def _risk_agent(db, month):
         """,
         (month,),
     ).fetchall()
+    recurring_rows = db.execute(
+        """
+        SELECT lower(trim(merchant)) AS merchant_key, MIN(merchant) AS merchant,
+               category, amount_cents, COUNT(*) AS occurrences,
+               COUNT(DISTINCT substr(occurred_on, 1, 7)) AS months,
+               MAX(occurred_on) AS last_date
+        FROM transactions
+        WHERE status = 'posted' AND kind = 'expense'
+          AND occurred_on >= ? AND occurred_on <= ?
+        GROUP BY merchant_key, category, amount_cents
+        HAVING months >= ?
+        ORDER BY months DESC, amount_cents DESC
+        """,
+        ((_month_offset(today, -5, 1)).isoformat(), today.isoformat(),
+         settings["recurringMinimumOccurrences"]),
+    ).fetchall()
+    recurring = [
+        {
+            "merchant": row["merchant"],
+            "category": row["category"],
+            "amount": cents_to_money(row["amount_cents"]),
+            "occurrences": row["occurrences"],
+            "distinctMonths": row["months"],
+            "lastDate": row["last_date"],
+            "explanation": (
+                f"Same merchant, category and amount appeared in {row['months']} "
+                "different months in the last six months."
+            ),
+        }
+        for row in recurring_rows
+    ]
+    current_spend = {row["category"]: row["spent_cents"] for row in _month_spend(db, month)}
+    drift = []
+    for category, spent_cents in sorted(current_spend.items()):
+        previous = []
+        for offset in (-3, -2, -1):
+            previous_month = _month_offset(today, offset, 1).strftime("%Y-%m")
+            rows = {row["category"]: row["spent_cents"] for row in _month_spend(db, previous_month)}
+            previous.append(rows.get(category, 0))
+        baseline = sum(previous) / len(previous)
+        if baseline <= 0:
+            continue
+        change_percent = (spent_cents - baseline) * 100 / baseline
+        if change_percent >= settings["categoryDriftPercent"]:
+            drift.append(
+                {
+                    "category": category,
+                    "currentSpend": cents_to_money(spent_cents),
+                    "previousThreeMonthAverage": cents_to_money(round(baseline)),
+                    "changePercent": round(change_percent, 1),
+                    "explanation": (
+                        "Current-month spend is compared with the average of the "
+                        "previous three calendar months."
+                    ),
+                }
+            )
     return {
         "largeExpenses": [
             {
@@ -708,10 +955,14 @@ def _risk_agent(db, month):
             }
             for row in duplicates
         ],
+        "recurringExpenses": recurring,
+        "categoryDrift": drift,
     }
 
 
-def _budget_agent(db, month):
+def _budget_agent(db, month, settings=None, today=None):
+    settings = settings or DEFAULT_SETTINGS
+    today = today or date.today()
     budgets = db.execute(
         """
         SELECT budgets.category, budgets.limit_cents,
@@ -731,8 +982,16 @@ def _budget_agent(db, month):
 
     results = []
     for row in budgets:
-        utilization = round(row["spent_cents"] * 100 / row["limit_cents"])
-        status = "over_budget" if utilization >= 100 else "watch" if utilization >= 80 else "on_track"
+        exact_utilization = row["spent_cents"] * 100 / row["limit_cents"]
+        utilization = round(exact_utilization, 1)
+        status = (
+            "over_budget" if exact_utilization >= 100
+            else "watch" if exact_utilization >= settings["budgetWatchPercent"]
+            else "on_track"
+        )
+        days_in_month = calendar.monthrange(today.year, today.month)[1]
+        projected_cents = round(row["spent_cents"] * days_in_month / today.day)
+        projected_utilization = projected_cents * 100 / row["limit_cents"]
         results.append(
             {
                 "category": row["category"],
@@ -740,12 +999,25 @@ def _budget_agent(db, month):
                 "spent": cents_to_money(row["spent_cents"]),
                 "utilizationPercent": utilization,
                 "status": status,
+                "remaining": cents_to_money(row["limit_cents"] - row["spent_cents"]),
+                "projectedSpend": cents_to_money(projected_cents),
+                "projectedUtilizationPercent": round(projected_utilization, 1),
+                "forecastStatus": (
+                    "over_budget" if projected_utilization >= 100
+                    else "watch" if projected_utilization >= settings["budgetWatchPercent"]
+                    else "on_track"
+                ),
+                "forecastExplanation": (
+                    f"Linear projection from {today.day} elapsed day(s) "
+                    f"of a {days_in_month}-day month; it is not a prediction guarantee."
+                ),
             }
         )
     return results
 
 
-def _report_agent(spending, risks, budgets):
+def _report_agent(spending, risks, budgets, settings=None):
+    settings = settings or DEFAULT_SETTINGS
     recommendations = []
     for budget in budgets:
         if budget["status"] == "over_budget":
@@ -778,8 +1050,43 @@ def _report_agent(spending, risks, budgets):
                 "priority": "medium",
                 "title": "Review large expenses",
                 "detail": (
-                    f"{len(risks['largeExpenses'])} expense(s) of at least $1,000 "
+                    f"{len(risks['largeExpenses'])} expense(s) at or above the configured "
+                    f"{settings['currency']} {settings['largeExpenseThreshold']:,.2f} threshold "
                     "may need approval evidence."
+                ),
+            }
+        )
+    for budget in budgets:
+        if budget["status"] == "on_track" and budget.get("forecastStatus") == "over_budget":
+            recommendations.append(
+                {
+                    "priority": "medium",
+                    "title": f"{budget['category']} is forecast to exceed its budget",
+                    "detail": (
+                        f"Linear month-end projection is {budget['projectedUtilizationPercent']}% "
+                        "of the limit based on elapsed days."
+                    ),
+                }
+            )
+    for item in risks.get("categoryDrift", []):
+        recommendations.append(
+            {
+                "priority": "medium",
+                "title": f"{item['category']} spend has risen sharply",
+                "detail": (
+                    f"Up {item['changePercent']}% versus the previous three-month average; "
+                    f"{item['explanation']}"
+                ),
+            }
+        )
+    if risks.get("recurringExpenses"):
+        recommendations.append(
+            {
+                "priority": "low",
+                "title": "Recurring expenses identified",
+                "detail": (
+                    f"{len(risks['recurringExpenses'])} repeated merchant/category/amount "
+                    "pattern(s) were found across different months."
                 ),
             }
         )
@@ -797,7 +1104,9 @@ def _report_agent(spending, risks, budgets):
 def run_finance_review(database_path=DATABASE_PATH):
     run_id = str(uuid.uuid4())
     started_at = datetime.now(timezone.utc).isoformat()
-    month = date.today().strftime("%Y-%m")
+    today = date.today()
+    month = today.strftime("%Y-%m")
+    settings = get_settings(database_path)
     with closing(connect(database_path)) as db:
         db.execute(
             "INSERT INTO workflow_runs (id, status, started_at) VALUES (?, 'running', ?)",
@@ -811,17 +1120,17 @@ def run_finance_review(database_path=DATABASE_PATH):
                 db, run_id, "transaction_analyst",
                 "Summarized this month's posted expenses by category.", spending,
             )
-            risks = _risk_agent(db, month)
+            risks = _risk_agent(db, month, settings, today)
             _record_event(
                 db, run_id, "risk_analyst",
                 "Checked for large expenses and same-day merchant/amount matches.", risks,
             )
-            budgets = _budget_agent(db, month)
+            budgets = _budget_agent(db, month, settings, today)
             _record_event(
                 db, run_id, "budget_analyst",
                 "Compared this month's category spend with configured budgets.", {"budgets": budgets},
             )
-            recommendations = _report_agent(spending, risks, budgets)
+            recommendations = _report_agent(spending, risks, budgets, settings)
             _record_event(
                 db, run_id, "reporting_agent",
                 "Created prioritized items for a person to review.",
@@ -837,6 +1146,7 @@ def run_finance_review(database_path=DATABASE_PATH):
                 "risks": risks,
                 "budgets": budgets,
                 "recommendations": recommendations,
+                "policy": settings,
                 "notice": "Findings are for review; they do not authorize payments or replace financial advice.",
             }
             db.execute(

@@ -1,16 +1,36 @@
 const $ = (selector) => document.querySelector(selector);
-const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+let money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+let transactionTotal = 0;
+let searchTimer;
+
+function setCurrency(currency) {
+  try {
+    money = new Intl.NumberFormat(undefined, { style: "currency", currency });
+  } catch {
+    money = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+  }
+  document.querySelectorAll("[data-currency-label]").forEach((element) => {
+    element.textContent = element.dataset.currencyLabel.replace("{currency}", currency);
+  });
+}
 const displayDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
 
 let allTransactions = [];
 let toastTimer;
 
-async function request(path, options = {}) {
-  const response = await fetch(path, {
-    headers: options.body ? { "Content-Type": "application/json" } : {},
-    ...options,
-  });
-  const data = await response.json();
+async function request(path, options = {}, retry = true) {
+  const headers = { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) };
+  const token = sessionStorage.getItem("financeApiToken");
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(path, { ...options, headers });
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && retry) {
+    const supplied = window.prompt("Enter the finance API token for this session:");
+    if (supplied) {
+      sessionStorage.setItem("financeApiToken", supplied);
+      return request(path, options, false);
+    }
+  }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
   return data;
 }
@@ -33,6 +53,7 @@ function node(tag, className, text) {
 
 async function loadOverview() {
   const overview = await request("/api/overview");
+  setCurrency(overview.currency || "USD");
   $("#balance").textContent = money.format(overview.balance);
   $("#expenses").textContent = money.format(overview.monthlyExpenses);
   $("#transaction-count").textContent = String(overview.transactionCount);
@@ -45,10 +66,19 @@ async function loadOverview() {
 }
 
 async function loadTransactions() {
-  const result = await request("/api/transactions?limit=100");
+  const params = new URLSearchParams({ limit: "100" });
+  const search = $("#search").value.trim();
+  const category = $("#category-filter").value;
+  const status = $("#status-filter").value;
+  if (search) params.set("search", search);
+  if (category) params.set("category", category);
+  if (status) params.set("status", status);
+  const result = await request(`/api/transactions?${params}`);
   allTransactions = result.transactions;
+  transactionTotal = result.total ?? allTransactions.length;
   const selectedCategory = $("#category-filter").value;
-  const categories = [...new Set(allTransactions.map((transaction) => transaction.category))].sort();
+  const existingCategories = [...$("#category-filter").options].map((option) => option.value).filter(Boolean);
+  const categories = [...new Set([...existingCategories, ...allTransactions.map((transaction) => transaction.category)])].sort();
   const categoryFilter = $("#category-filter");
   categoryFilter.replaceChildren(node("option", "", "All categories"));
   categoryFilter.options[0].value = "";
@@ -62,20 +92,13 @@ async function loadTransactions() {
 }
 
 function renderTransactions() {
-  const query = $("#search").value.trim().toLowerCase();
-  const category = $("#category-filter").value;
-  const status = $("#status-filter").value;
-  const transactions = allTransactions.filter((item) =>
-    (!category || item.category === category)
-    && (!status || item.status === status)
-    && `${item.merchant} ${item.category} ${item.description}`.toLowerCase().includes(query),
-  );
+  const transactions = allTransactions;
   const body = $("#transactions");
   body.replaceChildren();
 
   if (!transactions.length) {
     const row = document.createElement("tr");
-    const cell = node("td", "empty-cell", allTransactions.length ? "No matching transactions." : "No transactions yet. Add one above to get started.");
+    const cell = node("td", "empty-cell", transactionTotal ? "No matching transactions." : "No transactions yet. Add one above to get started.");
     cell.colSpan = 5;
     row.append(cell);
     body.append(row);
@@ -106,7 +129,7 @@ function renderTransactions() {
       body.append(row);
     }
   }
-  $("#table-caption").textContent = `Showing ${transactions.length} of ${allTransactions.length} transactions`;
+  $("#table-caption").textContent = `Showing ${transactions.length} of ${transactionTotal} transactions`;
 }
 
 function renderCashflow(months) {
@@ -408,9 +431,12 @@ $("#run-review").addEventListener("click", async (event) => {
   }
 });
 
-$("#search").addEventListener("input", renderTransactions);
-$("#category-filter").addEventListener("change", renderTransactions);
-$("#status-filter").addEventListener("change", renderTransactions);
+$("#search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadTransactions().catch((error) => notify(error.message, true)), 250);
+});
+$("#category-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
+$("#status-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
 $("#transactions").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-post-transaction]");
   if (!button) return;
@@ -504,3 +530,23 @@ async function refresh() {
 
 $("#transaction-form").elements.date.value = new Date().toISOString().slice(0, 10);
 refresh().catch((error) => notify(error.message, true));
+
+$("#export-csv").addEventListener("click", async (event) => {
+  const token = sessionStorage.getItem("financeApiToken");
+  if (!token) return;
+  event.preventDefault();
+  try {
+    const response = await fetch("/api/transactions/export", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) throw new Error(`Export failed (${response.status}).`);
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "finance-transactions.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    notify(error.message, true);
+  }
+});

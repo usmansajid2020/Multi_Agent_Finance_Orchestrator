@@ -71,7 +71,7 @@
             <label class="wide">Merchant or source<input name="merchant" maxlength="120" placeholder="e.g. Office supplies" required></label>
             <label>Category<input name="category" maxlength="60" placeholder="e.g. office" required></label>
             <label>Type<select name="kind"><option value="expense">Expense</option><option value="income">Income</option></select></label>
-            <label>Amount (USD)<input name="amount" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
+            <label><span data-currency-label="Amount ({currency})">Amount (USD)</span><input name="amount" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
             <label>Date<input name="date" type="date" required></label>
             <label>Status<select name="status"><option value="posted">Posted</option><option value="pending">Pending</option></select></label>
             <label>Description <span class="optional">(optional)</span><input name="description" maxlength="300" placeholder="Add a note"></label>
@@ -85,7 +85,7 @@
           </div>
           <form id="budget-form" class="budget-form">
             <label>Category<input name="category" maxlength="60" placeholder="e.g. travel" required></label>
-            <label>Monthly limit (USD)<input name="limit" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
+            <label><span data-currency-label="Monthly limit ({currency})">Monthly limit (USD)</span><input name="limit" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
             <button class="secondary-button" type="submit">Save budget</button>
           </form>
           <div class="subheading"><h3>Budget status</h3><span id="budget-period"></span></div>
@@ -101,7 +101,7 @@
               <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search ledger" aria-label="Search transactions"></label>
               <select id="category-filter" aria-label="Filter by category"><option value="">All categories</option></select>
               <select id="status-filter" aria-label="Filter by status"><option value="">All status</option><option value="posted">Posted</option><option value="pending">Pending</option></select>
-              <a class="table-action" href="/api/transactions/export">Export CSV</a>
+              <a class="table-action" href="/api/transactions/export" id="export-csv">Export CSV</a>
               <label class="table-action import-action" for="csv-file">Import CSV</label>
               <input id="csv-file" class="file-input" type="file" accept=".csv,text/csv">
             </div>
@@ -165,7 +165,7 @@
         <a href="/api/protocols"><b class="protocol-mark mcp">M</b><span><strong>MCP</strong><small>Finance tools</small></span><i>↗</i></a>
       </section>
 
-      <footer><span>Finance Operations <i>·</i> USD ledger</span><span>Clear records. Reviewable analysis.</span></footer>
+      <footer><span data-currency-label="Finance Operations · {currency} ledger">Finance Operations · USD ledger</span><span>Clear records. Reviewable analysis.</span></footer>
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
     </main>
   </body>
