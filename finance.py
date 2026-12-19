@@ -91,7 +91,7 @@ def initialize_database(database_path=DATABASE_PATH):
             CREATE TABLE IF NOT EXISTS transaction_events (
                 id TEXT PRIMARY KEY,
                 transaction_id TEXT NOT NULL REFERENCES transactions(id),
-                event_type TEXT NOT NULL CHECK (event_type IN ('created', 'imported', 'posted')),
+                event_type TEXT NOT NULL CHECK (event_type IN ('created', 'imported', 'posted', 'updated')),
                 previous_status TEXT,
                 new_status TEXT NOT NULL CHECK (new_status IN ('posted', 'pending')),
                 details TEXT NOT NULL,
@@ -177,6 +177,33 @@ def initialize_database(database_path=DATABASE_PATH):
             ON import_batches (resolved_fingerprint)
             """
         )
+        events_schema = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transaction_events'"
+        ).fetchone()
+        if events_schema and "'updated'" not in events_schema["sql"]:
+            db.executescript(
+                """
+                CREATE TABLE transaction_events_migrated (
+                    id TEXT PRIMARY KEY,
+                    transaction_id TEXT NOT NULL REFERENCES transactions(id),
+                    event_type TEXT NOT NULL CHECK (
+                        event_type IN ('created', 'imported', 'posted', 'updated')
+                    ),
+                    previous_status TEXT,
+                    new_status TEXT NOT NULL CHECK (new_status IN ('posted', 'pending')),
+                    details TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO transaction_events_migrated
+                    (id, transaction_id, event_type, previous_status, new_status, details, created_at)
+                SELECT id, transaction_id, event_type, previous_status, new_status, details, created_at
+                FROM transaction_events;
+                DROP TABLE transaction_events;
+                ALTER TABLE transaction_events_migrated RENAME TO transaction_events;
+                CREATE INDEX transaction_events_transaction_idx
+                    ON transaction_events (transaction_id, created_at);
+                """
+            )
         db.commit()
 
 
@@ -597,6 +624,94 @@ def post_pending_transaction(transaction_id, database_path=DATABASE_PATH):
             (transaction_id,),
         ).fetchone()
     return transaction_from_row(row)
+
+
+_TRANSACTION_COLUMNS = (
+    "id, merchant, category, kind, amount_cents, status, description, occurred_on"
+)
+
+
+def get_transaction(transaction_id, database_path=DATABASE_PATH):
+    with closing(connect(database_path)) as db:
+        row = db.execute(
+            f"SELECT {_TRANSACTION_COLUMNS} FROM transactions WHERE id = ?",
+            (transaction_id,),
+        ).fetchone()
+    if not row:
+        raise TransactionNotFoundError("Transaction not found.")
+    return transaction_from_row(row)
+
+
+def update_transaction(transaction_id, data, database_path=DATABASE_PATH):
+    """Apply a partial update, recording changed fields in the audit trail."""
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Provide at least one transaction field to update.")
+    editable = {"merchant", "category", "kind", "amount", "status", "description", "date"}
+    if set(data) - editable:
+        raise ValueError("Transaction contains unsupported fields.")
+    with closing(connect(database_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            f"SELECT {_TRANSACTION_COLUMNS} FROM transactions WHERE id = ?",
+            (transaction_id,),
+        ).fetchone()
+        if not row:
+            db.rollback()
+            raise TransactionNotFoundError("Transaction not found.")
+        existing = transaction_from_row(row)
+        merged = {key: existing[key] for key in editable}
+        merged.update(data)
+        prepared = _prepare_transaction(merged)
+        changed = [
+            field for field in sorted(editable) if prepared[field] != existing[field]
+        ]
+        if not changed:
+            db.rollback()
+            return existing
+        db.execute(
+            """
+            UPDATE transactions
+            SET merchant = ?, category = ?, kind = ?, amount_cents = ?,
+                status = ?, description = ?, occurred_on = ?
+            WHERE id = ?
+            """,
+            (
+                prepared["merchant"],
+                prepared["category"],
+                prepared["kind"],
+                money_to_cents(prepared["amount"]),
+                prepared["status"],
+                prepared["description"],
+                prepared["date"],
+                transaction_id,
+            ),
+        )
+        _record_transaction_event(
+            db, transaction_id, "updated", existing["status"], prepared["status"],
+            "Updated fields: " + ", ".join(changed) + ".",
+        )
+        db.commit()
+    return {**prepared, "id": transaction_id}
+
+
+def delete_transaction(transaction_id, database_path=DATABASE_PATH):
+    """Remove a transaction and its audit events; returns the removed record."""
+    with closing(connect(database_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            f"SELECT {_TRANSACTION_COLUMNS} FROM transactions WHERE id = ?",
+            (transaction_id,),
+        ).fetchone()
+        if not row:
+            db.rollback()
+            raise TransactionNotFoundError("Transaction not found.")
+        removed = transaction_from_row(row)
+        db.execute(
+            "DELETE FROM transaction_events WHERE transaction_id = ?", (transaction_id,)
+        )
+        db.execute("DELETE FROM transactions WHERE id = ?", (transaction_id,))
+        db.commit()
+    return removed
 
 
 def list_transaction_events(transaction_id, database_path=DATABASE_PATH):

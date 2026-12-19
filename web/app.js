@@ -123,6 +123,11 @@ function renderTransactions() {
         postButton.setAttribute("aria-label", `Mark ${transaction.merchant} as posted`);
         status.append(postButton);
       }
+      const deleteButton = node("button", "post-button", "Delete");
+      deleteButton.type = "button";
+      deleteButton.dataset.deleteTransaction = transaction.id;
+      deleteButton.setAttribute("aria-label", `Delete ${transaction.merchant} transaction`);
+      status.append(deleteButton);
       row.append(status);
       const amount = transaction.kind === "expense" ? -transaction.amount : transaction.amount;
       row.append(node("td", "right amount", money.format(amount)));
@@ -438,15 +443,24 @@ $("#search").addEventListener("input", () => {
 $("#category-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
 $("#status-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
 $("#transactions").addEventListener("click", async (event) => {
-  const button = event.target.closest("[data-post-transaction]");
+  const postButton = event.target.closest("[data-post-transaction]");
+  const deleteButton = event.target.closest("[data-delete-transaction]");
+  const button = postButton || deleteButton;
   if (!button) return;
-  if (!window.confirm("Mark this transaction as posted? This only updates the ledger; no payment is sent.")) return;
+  if (postButton && !window.confirm("Mark this transaction as posted? This only updates the ledger; no payment is sent.")) return;
+  if (deleteButton && !window.confirm("Delete this transaction? This removes it and its audit trail from the ledger.")) return;
   button.disabled = true;
   try {
-    const id = encodeURIComponent(button.dataset.postTransaction);
-    await request(`/api/transactions/${id}/post`, { method: "POST", body: "{}" });
+    if (postButton) {
+      const id = encodeURIComponent(postButton.dataset.postTransaction);
+      await request(`/api/transactions/${id}/post`, { method: "POST", body: "{}" });
+      notify("Transaction marked as posted and recorded in its audit trail.");
+    } else {
+      const id = encodeURIComponent(deleteButton.dataset.deleteTransaction);
+      await request(`/api/transactions/${id}`, { method: "DELETE" });
+      notify("Transaction deleted from the ledger.");
+    }
     await refresh();
-    notify("Transaction marked as posted and recorded in its audit trail.");
   } catch (error) {
     button.disabled = false;
     notify(error.message, true);

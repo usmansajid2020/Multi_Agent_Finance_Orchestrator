@@ -458,6 +458,17 @@ def handle_request(
         if transaction_match and (transaction_match.group(2) or "").lower() == "events" and method == "GET":
             events = finance.list_transaction_events(transaction_match.group(1), database_path)
             return json_response(200, {"events": events})
+        if transaction_match and not transaction_match.group(2) and method == "GET":
+            transaction = finance.get_transaction(transaction_match.group(1), database_path)
+            return json_response(200, {"transaction": transaction})
+        if transaction_match and not transaction_match.group(2) and method in ("PUT", "PATCH"):
+            transaction = finance.update_transaction(
+                transaction_match.group(1), payload, database_path
+            )
+            return json_response(200, {"transaction": transaction})
+        if transaction_match and not transaction_match.group(2) and method == "DELETE":
+            removed = finance.delete_transaction(transaction_match.group(1), database_path)
+            return json_response(200, {"deleted": True, "transaction": removed})
         if path == "/api/transactions/import" and method == "POST":
             csv_text = body.get("csv") if isinstance(body, dict) else body
             if not isinstance(csv_text, str) or not csv_text.strip():
@@ -809,6 +820,9 @@ class FinanceHandler(BaseHTTPRequestHandler):
         self._handle()
 
     def do_PATCH(self):
+        self._handle()
+
+    def do_DELETE(self):
         self._handle()
 
     def do_HEAD(self):
