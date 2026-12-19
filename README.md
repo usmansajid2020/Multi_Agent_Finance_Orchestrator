@@ -164,7 +164,7 @@ curl -X PUT http://127.0.0.1:8000/api/settings \
 | Web application | `/` | Manage a ledger, set category budgets, and review findings |
 | REST API | `/api/overview`, `/api/transactions`, `/api/budgets`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
 | LLM orchestrator | `/api/agent/status`, `/api/agent/runs` | Plan read-only MCP calls, delegate to A2A agents, and inspect persisted traces |
-| Ledger operations | `/api/transactions/import`, `/api/transactions/export`, `/api/transactions/{id}/post`, `/api/transactions/{id}/events` | Import/export statements and reconcile pending transactions |
+| Ledger operations | `/api/transactions/import`, `/api/transactions/export`, `/api/transactions/{id}`, `/api/transactions/{id}/post`, `/api/transactions/{id}/events` | Import/export statements, edit or delete records, and reconcile pending transactions |
 | MCP | `POST /mcp` | JSON-RPC `initialize`, `tools/list`, and `tools/call` (2025-06-18) |
 | A2A | `/.well-known/agent-card.json`, `POST /a2a` | Discover the finance agent, submit a message, and retrieve its task |
 
@@ -178,6 +178,16 @@ Transaction listing supports server-side `search`, `category`, `status`, and
 The ledger supports CSV import and export at `POST /api/transactions/import` and `GET /api/transactions/export`. CSV imports require `merchant`, `category`, and `amount` columns; `kind`, `status`, `date`, and `description` are optional. Imports validate the entire file before writing, so a bad row cannot leave a partial import. Re-importing the same set of transactions is detected and skipped to prevent accidentally duplicating a statement. Files may contain up to 500 records. Exports escape spreadsheet formula cells while preserving their values when imported back. The dashboard plots six months of posted income and expenses, filters the ledger by category and status, and lets you reopen saved review traces.
 
 Pending transactions can be marked posted from the ledger or with `POST /api/transactions/{id}/post`. The change is conditional, rejects future-dated transactions, affects the balance only once, and records the before/after status in the audit trail. Read that trail with `GET /api/transactions/{id}/events`.
+
+Individual transactions support `GET /api/transactions/{id}`,
+`PATCH /api/transactions/{id}` for partial updates (any of `merchant`,
+`category`, `kind`, `amount`, `status`, `description`, `date`), and
+`DELETE /api/transactions/{id}`. Updates are validated like new records,
+reject future dates for posted transactions, and record the changed field
+names as an `updated` audit event; an update that changes nothing adds no
+event. Deleting removes the transaction together with its audit trail and
+returns the removed record, so export first if you need a copy. The
+dashboard offers a Delete button per ledger row.
 
 Example REST requests:
 
