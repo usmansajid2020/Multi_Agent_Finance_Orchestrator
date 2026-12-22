@@ -440,7 +440,11 @@ def handle_request(
                     key: _export_csv_cell(value)
                     for key, value in transaction.items()
                 }
-                for transaction in finance.export_transactions(database_path)
+                for transaction in finance.export_transactions(
+                    database_path,
+                    date_from=query.get("from", [None])[0],
+                    date_to=query.get("to", [None])[0],
+                )
             )
             return 200, output.getvalue().encode("utf-8-sig"), {
                 "content-type": "text/csv; charset=utf-8",
@@ -557,6 +561,8 @@ def handle_request(
                     status=query.get("status", [None])[0],
                     kind=query.get("kind", [None])[0],
                     search=query.get("search", [None])[0],
+                    date_from=query.get("from", [None])[0],
+                    date_to=query.get("to", [None])[0],
                     database_path=database_path,
                 ),
             )

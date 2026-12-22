@@ -315,6 +315,21 @@ def _validate_date(value):
     return value
 
 
+def _validate_date_filter(value, label):
+    """Return a strict YYYY-MM-DD filter bound, or None when unset."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must use YYYY-MM-DD format.")
+    try:
+        parsed_date = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{label} must use YYYY-MM-DD format.") from None
+    if parsed_date.isoformat() != value:
+        raise ValueError(f"{label} must use YYYY-MM-DD format.")
+    return value
+
+
 def _prepare_transaction(data):
     if not isinstance(data, dict):
         raise ValueError("Transaction must be a JSON object.")
@@ -468,14 +483,16 @@ def import_transactions(records, database_path=DATABASE_PATH):
     return {"imported": len(transactions), "duplicateImport": False}
 
 
-def export_transactions(database_path=DATABASE_PATH):
+def export_transactions(database_path=DATABASE_PATH, date_from=None, date_to=None):
+    where, parameters = _transaction_filters(date_from=date_from, date_to=date_to)
     with closing(connect(database_path)) as db:
         rows = db.execute(
-            """
+            f"""
             SELECT merchant, category, kind, amount_cents, status, occurred_on, description
-            FROM transactions
+            FROM transactions {where}
             ORDER BY occurred_on DESC, created_at DESC
-            """
+            """,
+            parameters,
         ).fetchall()
     return [
         {
@@ -491,7 +508,8 @@ def export_transactions(database_path=DATABASE_PATH):
     ]
 
 
-def _transaction_filters(category=None, status=None, kind=None, search=None):
+def _transaction_filters(category=None, status=None, kind=None, search=None,
+                         date_from=None, date_to=None):
     if category is not None and not isinstance(category, str):
         raise ValueError("Category must be a string.")
     if status is not None and status not in ("posted", "pending"):
@@ -500,6 +518,10 @@ def _transaction_filters(category=None, status=None, kind=None, search=None):
         raise ValueError("Type must be expense or income.")
     if search is not None and (not isinstance(search, str) or len(search) > 120):
         raise ValueError("Search must be a string of at most 120 characters.")
+    date_from = _validate_date_filter(date_from, "from")
+    date_to = _validate_date_filter(date_to, "to")
+    if date_from and date_to and date_from > date_to:
+        raise ValueError("from must be on or before to.")
     conditions, parameters = [], []
     if category:
         conditions.append("category = ?")
@@ -510,6 +532,12 @@ def _transaction_filters(category=None, status=None, kind=None, search=None):
     if kind:
         conditions.append("kind = ?")
         parameters.append(kind)
+    if date_from:
+        conditions.append("occurred_on >= ?")
+        parameters.append(date_from)
+    if date_to:
+        conditions.append("occurred_on <= ?")
+        parameters.append(date_to)
     if search and search.strip():
         escaped = search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -523,20 +551,24 @@ def _transaction_filters(category=None, status=None, kind=None, search=None):
 
 
 def list_transactions(limit=50, category=None, status=None, database_path=DATABASE_PATH,
-                      offset=0, kind=None, search=None):
+                      offset=0, kind=None, search=None, date_from=None, date_to=None):
     return search_transactions(
         limit=limit, offset=offset, category=category, status=status,
-        kind=kind, search=search, database_path=database_path,
+        kind=kind, search=search, date_from=date_from, date_to=date_to,
+        database_path=database_path,
     )["transactions"]
 
 
 def search_transactions(limit=50, offset=0, category=None, status=None, kind=None,
-                        search=None, database_path=DATABASE_PATH):
+                        search=None, date_from=None, date_to=None,
+                        database_path=DATABASE_PATH):
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer from 1 to 100.")
     if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= 1_000_000:
         raise ValueError("offset must be an integer from 0 to 1000000.")
-    where, parameters = _transaction_filters(category, status, kind, search)
+    where, parameters = _transaction_filters(
+        category, status, kind, search, date_from, date_to
+    )
     with closing(connect(database_path)) as db:
         total = db.execute(
             f"SELECT COUNT(*) AS count FROM transactions {where}", parameters

@@ -7,6 +7,12 @@ GET http://127.0.0.1:8000/api/overview
 ### Search and paginate transactions
 GET http://127.0.0.1:8000/api/transactions?search=cloud&limit=20&offset=0
 
+### List one month (inclusive date range; either bound may be omitted)
+GET http://127.0.0.1:8000/api/transactions?from=2026-11-01&to=2026-11-30
+
+### Export one month as CSV
+GET http://127.0.0.1:8000/api/transactions/export?from=2026-11-01&to=2026-11-30
+
 ### Settings
 GET http://127.0.0.1:8000/api/settings
 

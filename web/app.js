@@ -70,9 +70,17 @@ async function loadTransactions() {
   const search = $("#search").value.trim();
   const category = $("#category-filter").value;
   const status = $("#status-filter").value;
+  const dateFrom = $("#date-from").value;
+  const dateTo = $("#date-to").value;
   if (search) params.set("search", search);
   if (category) params.set("category", category);
   if (status) params.set("status", status);
+  if (dateFrom) params.set("from", dateFrom);
+  if (dateTo) params.set("to", dateTo);
+  const exportParams = new URLSearchParams();
+  if (dateFrom) exportParams.set("from", dateFrom);
+  if (dateTo) exportParams.set("to", dateTo);
+  $("#export-csv").href = `/api/transactions/export${exportParams.size ? `?${exportParams}` : ""}`;
   const result = await request(`/api/transactions?${params}`);
   allTransactions = result.transactions;
   transactionTotal = result.total ?? allTransactions.length;
@@ -442,6 +450,8 @@ $("#search").addEventListener("input", () => {
 });
 $("#category-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
 $("#status-filter").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
+$("#date-from").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
+$("#date-to").addEventListener("change", () => loadTransactions().catch((error) => notify(error.message, true)));
 $("#transactions").addEventListener("click", async (event) => {
   const postButton = event.target.closest("[data-post-transaction]");
   const deleteButton = event.target.closest("[data-delete-transaction]");
@@ -550,7 +560,7 @@ $("#export-csv").addEventListener("click", async (event) => {
   if (!token) return;
   event.preventDefault();
   try {
-    const response = await fetch("/api/transactions/export", {
+    const response = await fetch(event.currentTarget.href, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!response.ok) throw new Error(`Export failed (${response.status}).`);

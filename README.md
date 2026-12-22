@@ -171,11 +171,13 @@ curl -X PUT http://127.0.0.1:8000/api/settings \
 `GET /api/protocols` lists the MCP, A2A, and orchestrator endpoints. MCP exposes `get_cashflow_summary`, `list_transactions`, `record_transaction`, and `run_finance_review`; clients negotiate protocol version `2025-06-18` during `initialize` and send the returned `MCP-Protocol-Version` header on later requests. A2A accepts `message/send` and `tasks/get` JSON-RPC requests. The inbound finance A2A skill runs the deterministic finance review; the outbound enterprise-agent delegation is performed by the LLM orchestrator.
 
 Transaction listing supports server-side `search`, `category`, `status`, and
-`kind` filters with `limit`/`offset` pagination. Responses include `total` and
-`nextOffset`. Health routes are `/api/health/live` for liveness and
+`kind` filters plus an inclusive `from`/`to` date range (`YYYY-MM-DD`; either
+bound may be omitted) with `limit`/`offset` pagination. Responses include
+`total` and `nextOffset`. An invalid date, or a `from` after `to`, is rejected
+with a 400 error naming the problem. Health routes are `/api/health/live` for liveness and
 `/api/health/ready` for database readiness.
 
-The ledger supports CSV import and export at `POST /api/transactions/import` and `GET /api/transactions/export`. CSV imports require `merchant`, `category`, and `amount` columns; `kind`, `status`, `date`, and `description` are optional. Imports validate the entire file before writing, so a bad row cannot leave a partial import. Re-importing the same set of transactions is detected and skipped to prevent accidentally duplicating a statement. Files may contain up to 500 records. Exports escape spreadsheet formula cells while preserving their values when imported back. The dashboard plots six months of posted income and expenses, filters the ledger by category and status, and lets you reopen saved review traces.
+The ledger supports CSV import and export at `POST /api/transactions/import` and `GET /api/transactions/export`. Export accepts the same inclusive `from`/`to` date range as the listing, so a single month or statement period can be exported on its own; the dashboard's date filters apply to both the ledger and its Export CSV button. CSV imports require `merchant`, `category`, and `amount` columns; `kind`, `status`, `date`, and `description` are optional. Imports validate the entire file before writing, so a bad row cannot leave a partial import. Re-importing the same set of transactions is detected and skipped to prevent accidentally duplicating a statement. Files may contain up to 500 records. Exports escape spreadsheet formula cells while preserving their values when imported back. The dashboard plots six months of posted income and expenses, filters the ledger by category and status, and lets you reopen saved review traces.
 
 Pending transactions can be marked posted from the ledger or with `POST /api/transactions/{id}/post`. The change is conditional, rejects future-dated transactions, affects the balance only once, and records the before/after status in the audit trail. Read that trail with `GET /api/transactions/{id}/events`.
 
@@ -194,6 +196,8 @@ Example REST requests:
 ```bash
 curl http://127.0.0.1:8000/api/overview
 curl 'http://127.0.0.1:8000/api/transactions?search=cloud&limit=20&offset=0'
+curl 'http://127.0.0.1:8000/api/transactions?from=2026-11-01&to=2026-11-30'
+curl 'http://127.0.0.1:8000/api/transactions/export?from=2026-11-01&to=2026-11-30'
 curl -X POST http://127.0.0.1:8000/api/workflows \
   -H 'Content-Type: application/json' -d '{}'
 ```

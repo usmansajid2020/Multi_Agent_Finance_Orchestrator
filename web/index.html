@@ -101,6 +101,8 @@
               <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search ledger" aria-label="Search transactions"></label>
               <select id="category-filter" aria-label="Filter by category"><option value="">All categories</option></select>
               <select id="status-filter" aria-label="Filter by status"><option value="">All status</option><option value="posted">Posted</option><option value="pending">Pending</option></select>
+              <input id="date-from" type="date" aria-label="Transactions from date">
+              <input id="date-to" type="date" aria-label="Transactions to date">
               <a class="table-action" href="/api/transactions/export" id="export-csv">Export CSV</a>
               <label class="table-action import-action" for="csv-file">Import CSV</label>
               <input id="csv-file" class="file-input" type="file" accept=".csv,text/csv">
