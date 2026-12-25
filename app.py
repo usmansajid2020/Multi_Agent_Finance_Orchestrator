@@ -541,6 +541,18 @@ def handle_request(
             return json_response(200, agent_run)
         if path == "/api/overview" and method == "GET":
             return json_response(200, finance.get_overview(database_path))
+        if path == "/api/reports/categories" and method == "GET":
+            raw_status = query.get("status", ["posted"])[0]
+            return json_response(
+                200,
+                finance.category_summary(
+                    date_from=query.get("from", [None])[0],
+                    date_to=query.get("to", [None])[0],
+                    kind=query.get("kind", [None])[0],
+                    status=None if raw_status == "all" else raw_status,
+                    database_path=database_path,
+                ),
+            )
         if path == "/api/transactions" and method == "GET":
             raw_limit = query.get("limit", ["50"])[0]
             try:

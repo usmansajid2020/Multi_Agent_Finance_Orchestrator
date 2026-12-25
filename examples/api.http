@@ -13,6 +13,9 @@ GET http://127.0.0.1:8000/api/transactions?from=2026-11-01&to=2026-11-30
 ### Export one month as CSV
 GET http://127.0.0.1:8000/api/transactions/export?from=2026-11-01&to=2026-11-30
 
+### Category totals for one month (posted expenses by default)
+GET http://127.0.0.1:8000/api/reports/categories?from=2026-11-01&to=2026-11-30&kind=expense
+
 ### Settings
 GET http://127.0.0.1:8000/api/settings
 

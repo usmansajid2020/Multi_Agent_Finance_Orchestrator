@@ -591,6 +591,61 @@ def search_transactions(limit=50, offset=0, category=None, status=None, kind=Non
     }
 
 
+def category_summary(date_from=None, date_to=None, kind=None, status="posted",
+                     database_path=DATABASE_PATH):
+    """Totals per category and kind, optionally within an inclusive date range.
+
+    Defaults to posted transactions so pending items do not distort spend
+    reports; pass status="pending" for pending only, or status=None for both.
+    Rows are sorted by kind, then total descending. ``sharePercent`` is the
+    category's share of its kind's total in the selected range.
+    """
+    where, parameters = _transaction_filters(
+        status=status, kind=kind, date_from=date_from, date_to=date_to
+    )
+    with closing(connect(database_path)) as db:
+        rows = db.execute(
+            f"""
+            SELECT category, kind, COUNT(*) AS count,
+                   COALESCE(SUM(amount_cents), 0) AS total_cents
+            FROM transactions {where}
+            GROUP BY category, kind
+            ORDER BY kind ASC, total_cents DESC, category ASC
+            """,
+            parameters,
+        ).fetchall()
+    kind_totals = {}
+    for row in rows:
+        kind_totals[row["kind"]] = kind_totals.get(row["kind"], 0) + row["total_cents"]
+    categories = []
+    for row in rows:
+        total_cents = row["total_cents"]
+        kind_total = kind_totals[row["kind"]]
+        categories.append(
+            {
+                "category": row["category"],
+                "kind": row["kind"],
+                "total": cents_to_money(total_cents),
+                "count": row["count"],
+                "average": cents_to_money(round(total_cents / row["count"])),
+                "sharePercent": round(total_cents * 100 / kind_total, 1) if kind_total else 0,
+            }
+        )
+    return {
+        "from": _validate_date_filter(date_from, "from"),
+        "to": _validate_date_filter(date_to, "to"),
+        "kind": kind,
+        "status": status,
+        "categories": categories,
+        "totals": {
+            kind_name: cents_to_money(kind_totals.get(kind_name, 0))
+            for kind_name in ("expense", "income")
+            if kind is None or kind == kind_name
+        },
+        "transactionCount": sum(row["count"] for row in rows),
+    }
+
+
 def transaction_from_row(row):
     return {
         "id": row["id"],
