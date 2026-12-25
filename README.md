@@ -162,11 +162,13 @@ curl -X PUT http://127.0.0.1:8000/api/settings \
 | Interface | Routes | Purpose |
 | --- | --- | --- |
 | Web application | `/` | Manage a ledger, set category budgets, and review findings |
-| REST API | `/api/overview`, `/api/transactions`, `/api/budgets`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
+| REST API | `/api/overview`, `/api/transactions`, `/api/reports/categories`, `/api/budgets`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
 | LLM orchestrator | `/api/agent/status`, `/api/agent/runs` | Plan read-only MCP calls, delegate to A2A agents, and inspect persisted traces |
 | Ledger operations | `/api/transactions/import`, `/api/transactions/export`, `/api/transactions/{id}`, `/api/transactions/{id}/post`, `/api/transactions/{id}/events` | Import/export statements, edit or delete records, and reconcile pending transactions |
 | MCP | `POST /mcp` | JSON-RPC `initialize`, `tools/list`, and `tools/call` (2025-06-18) |
 | A2A | `/.well-known/agent-card.json`, `POST /a2a` | Discover the finance agent, submit a message, and retrieve its task |
+
+`GET /api/reports/categories` returns totals per category and kind, with transaction count, average amount, and each category's share of its kind's total. It accepts the same inclusive `from`/`to` date range, an optional `kind` (`expense` or `income`), and `status`: `posted` (the default, so pending items do not distort spend reports), `pending`, or `all`. Invalid dates, kinds, and statuses are rejected with a 400 error.
 
 `GET /api/protocols` lists the MCP, A2A, and orchestrator endpoints. MCP exposes `get_cashflow_summary`, `list_transactions`, `record_transaction`, and `run_finance_review`; clients negotiate protocol version `2025-06-18` during `initialize` and send the returned `MCP-Protocol-Version` header on later requests. A2A accepts `message/send` and `tasks/get` JSON-RPC requests. The inbound finance A2A skill runs the deterministic finance review; the outbound enterprise-agent delegation is performed by the LLM orchestrator.
 
@@ -198,6 +200,7 @@ curl http://127.0.0.1:8000/api/overview
 curl 'http://127.0.0.1:8000/api/transactions?search=cloud&limit=20&offset=0'
 curl 'http://127.0.0.1:8000/api/transactions?from=2026-11-01&to=2026-11-30'
 curl 'http://127.0.0.1:8000/api/transactions/export?from=2026-11-01&to=2026-11-30'
+curl 'http://127.0.0.1:8000/api/reports/categories?from=2026-11-01&to=2026-11-30&kind=expense'
 curl -X POST http://127.0.0.1:8000/api/workflows \
   -H 'Content-Type: application/json' -d '{}'
 ```
