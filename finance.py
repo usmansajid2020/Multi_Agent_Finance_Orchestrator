@@ -33,6 +33,17 @@ class TransactionStateConflictError(Exception):
     pass
 
 
+class BudgetAlertNotFoundError(Exception):
+    pass
+
+
+class BudgetAlertStateConflictError(Exception):
+    pass
+
+
+_UNSET = object()
+
+
 def connect(database_path=DATABASE_PATH):
     connection = sqlite3.connect(database_path, timeout=10)
     connection.row_factory = sqlite3.Row
@@ -78,8 +89,31 @@ def initialize_database(database_path=DATABASE_PATH):
             CREATE TABLE IF NOT EXISTS budgets (
                 category TEXT PRIMARY KEY,
                 limit_cents INTEGER NOT NULL CHECK (limit_cents > 0),
+                warn_percent REAL,
+                alert_percent REAL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS budget_alerts (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                month TEXT NOT NULL,
+                level TEXT NOT NULL CHECK (level IN ('warning', 'critical')),
+                threshold_percent REAL NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('active', 'acknowledged', 'resolved')
+                ),
+                spent_cents INTEGER NOT NULL,
+                pending_cents INTEGER NOT NULL DEFAULT 0,
+                limit_cents INTEGER NOT NULL,
+                first_triggered_at TEXT NOT NULL,
+                last_evaluated_at TEXT NOT NULL,
+                acknowledged_at TEXT,
+                resolved_at TEXT,
+                UNIQUE (category, month, level)
+            );
+            CREATE INDEX IF NOT EXISTS budget_alerts_month_idx
+                ON budget_alerts (month, status);
 
             CREATE TABLE IF NOT EXISTS import_batches (
                 fingerprint TEXT PRIMARY KEY,
@@ -159,6 +193,12 @@ def initialize_database(database_path=DATABASE_PATH):
         }.items():
             if column not in settings_columns:
                 db.execute(f"ALTER TABLE settings ADD COLUMN {column} {definition}")
+        budget_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(budgets)").fetchall()
+        }
+        for column in ("warn_percent", "alert_percent"):
+            if column not in budget_columns:
+                db.execute(f"ALTER TABLE budgets ADD COLUMN {column} REAL")
         import_columns = {
             row["name"] for row in db.execute("PRAGMA table_info(import_batches)").fetchall()
         }
@@ -819,22 +859,342 @@ def list_transaction_events(transaction_id, database_path=DATABASE_PATH):
     return [dict(event) for event in events]
 
 
-def upsert_budget(category, amount, database_path=DATABASE_PATH):
+def _budget_from_row(row, settings):
+    """Budget dict with effective thresholds (custom value or the default)."""
+    return {
+        "category": row["category"],
+        "limit": cents_to_money(row["limit_cents"]),
+        "warnPercent": (
+            row["warn_percent"]
+            if row["warn_percent"] is not None
+            else settings["budgetWatchPercent"]
+        ),
+        "alertPercent": (
+            row["alert_percent"] if row["alert_percent"] is not None else 100.0
+        ),
+        "customThresholds": (
+            row["warn_percent"] is not None or row["alert_percent"] is not None
+        ),
+    }
+
+
+def list_budgets(database_path=DATABASE_PATH):
+    settings = get_settings(database_path)
+    with closing(connect(database_path)) as db:
+        rows = db.execute(
+            "SELECT category, limit_cents, warn_percent, alert_percent "
+            "FROM budgets ORDER BY category"
+        ).fetchall()
+    return [_budget_from_row(row, settings) for row in rows]
+
+
+def upsert_budget(category, amount, database_path=DATABASE_PATH,
+                  warn_percent=_UNSET, alert_percent=_UNSET):
+    """Create or update a monthly category budget.
+
+    ``warn_percent``/``alert_percent`` set per-category alert thresholds.
+    Omit one to keep its current value, pass ``None`` to clear it back to the
+    default (the ``budgetWatchPercent`` setting for warnings, 100% for
+    critical alerts). The warning threshold must stay below the alert one.
+    """
     category = _validate_text(category, "Category", 60).lower().replace(" ", "_")
     limit_cents = money_to_cents(amount)
-    updated_at = datetime.now(timezone.utc).isoformat()
+    initialize_database(database_path)
+    settings = get_settings(database_path)
     with closing(connect(database_path)) as db:
+        existing = db.execute(
+            "SELECT warn_percent, alert_percent FROM budgets WHERE category = ?",
+            (category,),
+        ).fetchone()
+
+        def resolve(value, column, label):
+            if value is _UNSET:
+                return existing[column] if existing else None
+            if value is None:
+                return None
+            return _validate_percent(value, label)
+
+        warn = resolve(warn_percent, "warn_percent", "Warn percent")
+        alert = resolve(alert_percent, "alert_percent", "Alert percent")
+        effective_warn = warn if warn is not None else settings["budgetWatchPercent"]
+        effective_alert = alert if alert is not None else 100.0
+        if effective_warn >= effective_alert:
+            raise ValueError(
+                "Warn percent must be below alert percent "
+                f"({effective_warn:g}% is not below {effective_alert:g}%)."
+            )
         db.execute(
             """
-            INSERT INTO budgets (category, limit_cents, updated_at) VALUES (?, ?, ?)
+            INSERT INTO budgets
+                (category, limit_cents, warn_percent, alert_percent, updated_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(category) DO UPDATE SET
                 limit_cents = excluded.limit_cents,
+                warn_percent = excluded.warn_percent,
+                alert_percent = excluded.alert_percent,
                 updated_at = excluded.updated_at
             """,
-            (category, limit_cents, updated_at),
+            (
+                category, limit_cents, warn, alert,
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
         db.commit()
-    return {"category": category, "limit": cents_to_money(limit_cents)}
+        row = db.execute(
+            "SELECT category, limit_cents, warn_percent, alert_percent "
+            "FROM budgets WHERE category = ?",
+            (category,),
+        ).fetchone()
+    return _budget_from_row(row, settings)
+
+
+def _validate_month(value):
+    """Return a strict YYYY-MM month, defaulting to the current month."""
+    if value is None or value == "":
+        return date.today().strftime("%Y-%m")
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}", value):
+        raise ValueError("Month must use YYYY-MM format.")
+    year, month = int(value[:4]), int(value[5:7])
+    if not 1 <= month <= 12 or not 1970 <= year <= 9999:
+        raise ValueError("Month must use YYYY-MM format with a month from 01 to 12.")
+    return value
+
+
+def _alert_from_row(row, currency):
+    utilization = round(row["spent_cents"] * 100 / row["limit_cents"], 1)
+    return {
+        "id": row["id"],
+        "category": row["category"],
+        "month": row["month"],
+        "level": row["level"],
+        "status": row["status"],
+        "thresholdPercent": row["threshold_percent"],
+        "spent": cents_to_money(row["spent_cents"]),
+        "pending": cents_to_money(row["pending_cents"]),
+        "limit": cents_to_money(row["limit_cents"]),
+        "remaining": cents_to_money(row["limit_cents"] - row["spent_cents"]),
+        "overBy": cents_to_money(max(0, row["spent_cents"] - row["limit_cents"])),
+        "utilizationPercent": utilization,
+        "currency": currency,
+        "message": (
+            f"{row['category']} has used {utilization:g}% of its "
+            f"{row['month']} budget "
+            f"({cents_to_money(row['spent_cents']):,.2f} of "
+            f"{cents_to_money(row['limit_cents']):,.2f} {currency})."
+        ),
+        "firstTriggeredAt": row["first_triggered_at"],
+        "lastEvaluatedAt": row["last_evaluated_at"],
+        "acknowledgedAt": row["acknowledged_at"],
+        "resolvedAt": row["resolved_at"],
+    }
+
+
+def _alert_summary(alerts):
+    open_alerts = [alert for alert in alerts if alert["status"] != "resolved"]
+    return {
+        "active": sum(1 for alert in alerts if alert["status"] == "active"),
+        "acknowledged": sum(
+            1 for alert in alerts if alert["status"] == "acknowledged"
+        ),
+        "resolved": sum(1 for alert in alerts if alert["status"] == "resolved"),
+        "warning": sum(1 for alert in open_alerts if alert["level"] == "warning"),
+        "critical": sum(1 for alert in open_alerts if alert["level"] == "critical"),
+    }
+
+
+def evaluate_budget_alerts(month=None, database_path=DATABASE_PATH):
+    """Evaluate every budget for one month and persist threshold alerts.
+
+    Posted expense spend decides whether a threshold is crossed; pending
+    spend is reported on the alert but never triggers one. Each category,
+    month and level keeps a single alert row: re-evaluating refreshes the
+    figures instead of duplicating alerts, an acknowledged alert stays
+    acknowledged while it still applies, and an alert resolves itself once
+    spend falls back below its threshold (for example after an edit or
+    delete). Returns all alerts for the month, critical first.
+    """
+    month = _validate_month(month)
+    initialize_database(database_path)
+    settings = get_settings(database_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect(database_path)) as db:
+        budgets = db.execute(
+            """
+            SELECT budgets.category, budgets.limit_cents,
+                   budgets.warn_percent, budgets.alert_percent,
+                   COALESCE(posted.spent_cents, 0) AS spent_cents,
+                   COALESCE(pending.spent_cents, 0) AS pending_cents
+            FROM budgets
+            LEFT JOIN (
+                SELECT category, SUM(amount_cents) AS spent_cents
+                FROM transactions
+                WHERE status = 'posted' AND kind = 'expense'
+                  AND substr(occurred_on, 1, 7) = ?
+                GROUP BY category
+            ) AS posted ON posted.category = budgets.category
+            LEFT JOIN (
+                SELECT category, SUM(amount_cents) AS spent_cents
+                FROM transactions
+                WHERE status = 'pending' AND kind = 'expense'
+                  AND substr(occurred_on, 1, 7) = ?
+                GROUP BY category
+            ) AS pending ON pending.category = budgets.category
+            ORDER BY budgets.category
+            """,
+            (month, month),
+        ).fetchall()
+        for budget in budgets:
+            thresholds = (
+                (
+                    "warning",
+                    budget["warn_percent"]
+                    if budget["warn_percent"] is not None
+                    else settings["budgetWatchPercent"],
+                ),
+                (
+                    "critical",
+                    budget["alert_percent"]
+                    if budget["alert_percent"] is not None
+                    else 100.0,
+                ),
+            )
+            utilization = budget["spent_cents"] * 100 / budget["limit_cents"]
+            for level, threshold in thresholds:
+                existing = db.execute(
+                    "SELECT id, status FROM budget_alerts "
+                    "WHERE category = ? AND month = ? AND level = ?",
+                    (budget["category"], month, level),
+                ).fetchone()
+                if utilization >= threshold:
+                    if existing is None:
+                        db.execute(
+                            """
+                            INSERT INTO budget_alerts (
+                                id, category, month, level, threshold_percent,
+                                status, spent_cents, pending_cents, limit_cents,
+                                first_triggered_at, last_evaluated_at
+                            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(uuid.uuid4()), budget["category"], month,
+                                level, threshold, budget["spent_cents"],
+                                budget["pending_cents"], budget["limit_cents"],
+                                now, now,
+                            ),
+                        )
+                    else:
+                        # A resolved alert that crosses again reopens; an
+                        # acknowledged one keeps its acknowledgement.
+                        reopened = existing["status"] == "resolved"
+                        db.execute(
+                            """
+                            UPDATE budget_alerts SET
+                                threshold_percent = ?, spent_cents = ?,
+                                pending_cents = ?, limit_cents = ?,
+                                last_evaluated_at = ?,
+                                status = CASE WHEN ? THEN 'active' ELSE status END,
+                                first_triggered_at = CASE
+                                    WHEN ? THEN ? ELSE first_triggered_at END,
+                                acknowledged_at = CASE
+                                    WHEN ? THEN NULL ELSE acknowledged_at END,
+                                resolved_at = CASE
+                                    WHEN ? THEN NULL ELSE resolved_at END
+                            WHERE id = ?
+                            """,
+                            (
+                                threshold, budget["spent_cents"],
+                                budget["pending_cents"], budget["limit_cents"],
+                                now, reopened, reopened, now, reopened,
+                                reopened, existing["id"],
+                            ),
+                        )
+                elif existing is not None and existing["status"] != "resolved":
+                    db.execute(
+                        """
+                        UPDATE budget_alerts SET
+                            threshold_percent = ?, spent_cents = ?,
+                            pending_cents = ?, limit_cents = ?,
+                            last_evaluated_at = ?, status = 'resolved',
+                            resolved_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            threshold, budget["spent_cents"],
+                            budget["pending_cents"], budget["limit_cents"],
+                            now, now, existing["id"],
+                        ),
+                    )
+        db.commit()
+        rows = db.execute(
+            "SELECT * FROM budget_alerts WHERE month = ? "
+            "ORDER BY CASE level WHEN 'critical' THEN 0 ELSE 1 END, "
+            "spent_cents * 1.0 / limit_cents DESC, category",
+            (month,),
+        ).fetchall()
+    alerts = [_alert_from_row(row, settings["currency"]) for row in rows]
+    return {
+        "month": month,
+        "evaluatedAt": now,
+        "alerts": alerts,
+        "summary": _alert_summary(alerts),
+    }
+
+
+def list_budget_alerts(month=None, status=None, level=None,
+                       database_path=DATABASE_PATH):
+    """Read stored alerts without re-evaluating them."""
+    month = _validate_month(month)
+    if status is not None and status not in ("active", "acknowledged", "resolved"):
+        raise ValueError("Status must be active, acknowledged, or resolved.")
+    if level is not None and level not in ("warning", "critical"):
+        raise ValueError("Level must be warning or critical.")
+    initialize_database(database_path)
+    settings = get_settings(database_path)
+    where = ["month = ?"]
+    parameters = [month]
+    if status is not None:
+        where.append("status = ?")
+        parameters.append(status)
+    if level is not None:
+        where.append("level = ?")
+        parameters.append(level)
+    with closing(connect(database_path)) as db:
+        rows = db.execute(
+            f"SELECT * FROM budget_alerts WHERE {' AND '.join(where)} "
+            "ORDER BY CASE level WHEN 'critical' THEN 0 ELSE 1 END, "
+            "spent_cents * 1.0 / limit_cents DESC, category",
+            parameters,
+        ).fetchall()
+    alerts = [_alert_from_row(row, settings["currency"]) for row in rows]
+    return {"month": month, "alerts": alerts, "summary": _alert_summary(alerts)}
+
+
+def acknowledge_budget_alert(alert_id, database_path=DATABASE_PATH):
+    """Mark an open alert as seen; acknowledging twice is a no-op."""
+    initialize_database(database_path)
+    settings = get_settings(database_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect(database_path)) as db:
+        row = db.execute(
+            "SELECT * FROM budget_alerts WHERE id = ?", (alert_id,)
+        ).fetchone()
+        if row is None:
+            raise BudgetAlertNotFoundError("Budget alert not found.")
+        if row["status"] == "resolved":
+            raise BudgetAlertStateConflictError(
+                "This budget alert has already resolved."
+            )
+        if row["status"] == "active":
+            db.execute(
+                "UPDATE budget_alerts SET status = 'acknowledged', "
+                "acknowledged_at = ? WHERE id = ?",
+                (now, alert_id),
+            )
+            db.commit()
+            row = db.execute(
+                "SELECT * FROM budget_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+    return _alert_from_row(row, settings["currency"])
 
 
 def _month_offset(today, offset, day):
@@ -1168,6 +1528,7 @@ def _budget_agent(db, month, settings=None, today=None):
     budgets = db.execute(
         """
         SELECT budgets.category, budgets.limit_cents,
+               budgets.warn_percent, budgets.alert_percent,
                COALESCE(spend.spent_cents, 0) AS spent_cents
         FROM budgets
         LEFT JOIN (
@@ -1184,11 +1545,19 @@ def _budget_agent(db, month, settings=None, today=None):
 
     results = []
     for row in budgets:
+        warn_percent = (
+            row["warn_percent"]
+            if row["warn_percent"] is not None
+            else settings["budgetWatchPercent"]
+        )
+        alert_percent = (
+            row["alert_percent"] if row["alert_percent"] is not None else 100.0
+        )
         exact_utilization = row["spent_cents"] * 100 / row["limit_cents"]
         utilization = round(exact_utilization, 1)
         status = (
-            "over_budget" if exact_utilization >= 100
-            else "watch" if exact_utilization >= settings["budgetWatchPercent"]
+            "over_budget" if exact_utilization >= alert_percent
+            else "watch" if exact_utilization >= warn_percent
             else "on_track"
         )
         days_in_month = calendar.monthrange(today.year, today.month)[1]
@@ -1204,9 +1573,11 @@ def _budget_agent(db, month, settings=None, today=None):
                 "remaining": cents_to_money(row["limit_cents"] - row["spent_cents"]),
                 "projectedSpend": cents_to_money(projected_cents),
                 "projectedUtilizationPercent": round(projected_utilization, 1),
+                "warnPercent": warn_percent,
+                "alertPercent": alert_percent,
                 "forecastStatus": (
-                    "over_budget" if projected_utilization >= 100
-                    else "watch" if projected_utilization >= settings["budgetWatchPercent"]
+                    "over_budget" if projected_utilization >= alert_percent
+                    else "watch" if projected_utilization >= warn_percent
                     else "on_track"
                 ),
                 "forecastExplanation": (
@@ -1309,6 +1680,7 @@ def run_finance_review(database_path=DATABASE_PATH):
     today = date.today()
     month = today.strftime("%Y-%m")
     settings = get_settings(database_path)
+    budget_alerts = evaluate_budget_alerts(month, database_path)
     with closing(connect(database_path)) as db:
         db.execute(
             "INSERT INTO workflow_runs (id, status, started_at) VALUES (?, 'running', ?)",
@@ -1330,7 +1702,8 @@ def run_finance_review(database_path=DATABASE_PATH):
             budgets = _budget_agent(db, month, settings, today)
             _record_event(
                 db, run_id, "budget_analyst",
-                "Compared this month's category spend with configured budgets.", {"budgets": budgets},
+                "Compared this month's category spend with configured budgets.",
+                {"budgets": budgets, "budgetAlerts": budget_alerts},
             )
             recommendations = _report_agent(spending, risks, budgets, settings)
             _record_event(
@@ -1347,6 +1720,7 @@ def run_finance_review(database_path=DATABASE_PATH):
                 "spending": spending,
                 "risks": risks,
                 "budgets": budgets,
+                "budgetAlerts": budget_alerts,
                 "recommendations": recommendations,
                 "policy": settings,
                 "notice": "Findings are for review; they do not authorize payments or replace financial advice.",

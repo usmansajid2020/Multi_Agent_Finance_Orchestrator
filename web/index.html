@@ -86,10 +86,14 @@
           <form id="budget-form" class="budget-form">
             <label>Category<input name="category" maxlength="60" placeholder="e.g. travel" required></label>
             <label><span data-currency-label="Monthly limit ({currency})">Monthly limit (USD)</span><input name="limit" type="number" min="0.01" step="0.01" placeholder="0.00" required></label>
+            <label>Warn at %<input name="warnPercent" type="number" min="1" max="1000" step="1" placeholder="80"></label>
+            <label>Alert at %<input name="alertPercent" type="number" min="1" max="1000" step="1" placeholder="100"></label>
             <button class="secondary-button" type="submit">Save budget</button>
           </form>
           <div class="subheading"><h3>Budget status</h3><span id="budget-period"></span></div>
           <div id="budgets" class="budget-list"><p class="empty-note">Add a budget to track category spending.</p></div>
+          <div class="subheading"><h3>Budget alerts</h3><span id="budget-alert-summary"></span></div>
+          <div id="budget-alerts" class="budget-alert-list"><p class="empty-note">No budget alerts this month.</p></div>
         </article>
       </section>
 

@@ -581,20 +581,67 @@ def handle_request(
         if path == "/api/transactions" and method == "POST":
             return json_response(201, {"transaction": finance.create_transaction(payload, database_path)})
         if path == "/api/budgets" and method == "GET":
-            with closing(finance.connect(database_path)) as db:
-                rows = db.execute(
-                    "SELECT category, limit_cents FROM budgets ORDER BY category"
-                ).fetchall()
-            budgets = [
-                {"category": row["category"], "limit": finance.cents_to_money(row["limit_cents"])}
-                for row in rows
-            ]
-            return json_response(200, {"budgets": budgets})
+            return json_response(
+                200, {"budgets": finance.list_budgets(database_path)}
+            )
         if path == "/api/budgets" and method == "POST":
+            unsupported = set(payload) - {
+                "category", "limit", "warnPercent", "alertPercent"
+            }
+            if unsupported:
+                raise ValueError(
+                    "Budget contains unsupported fields: "
+                    + ", ".join(sorted(unsupported))
+                )
+            thresholds = {}
+            if "warnPercent" in payload:
+                thresholds["warn_percent"] = payload["warnPercent"]
+            if "alertPercent" in payload:
+                thresholds["alert_percent"] = payload["alertPercent"]
             budget = finance.upsert_budget(
-                payload.get("category"), payload.get("limit"), database_path
+                payload.get("category"), payload.get("limit"),
+                database_path, **thresholds,
             )
             return json_response(200, {"budget": budget})
+        if path == "/api/budgets/alerts" and method == "GET":
+            month = query.get("month", [None])[0]
+            raw_evaluate = query.get("evaluate", ["true"])[0].lower()
+            if raw_evaluate not in ("true", "false"):
+                raise ValueError("evaluate must be true or false.")
+            if raw_evaluate == "true":
+                finance.evaluate_budget_alerts(month, database_path)
+            return json_response(
+                200,
+                finance.list_budget_alerts(
+                    month=month,
+                    status=query.get("status", [None])[0],
+                    level=query.get("level", [None])[0],
+                    database_path=database_path,
+                ),
+            )
+        if path == "/api/budgets/alerts/evaluate" and method == "POST":
+            unsupported = set(payload) - {"month"}
+            if unsupported:
+                raise ValueError(
+                    "Alert evaluation contains unsupported fields: "
+                    + ", ".join(sorted(unsupported))
+                )
+            return json_response(
+                200,
+                finance.evaluate_budget_alerts(
+                    payload.get("month"), database_path
+                ),
+            )
+        alert_ack_match = re.fullmatch(
+            r"/api/budgets/alerts/([a-f0-9-]+)/acknowledge",
+            path,
+            flags=re.IGNORECASE,
+        )
+        if alert_ack_match and method == "POST":
+            alert = finance.acknowledge_budget_alert(
+                alert_ack_match.group(1), database_path
+            )
+            return json_response(200, {"alert": alert})
         if path == "/api/workflows" and method == "GET":
             return json_response(200, {"workflows": finance.list_workflows(database_path)})
         if path == "/api/workflows" and method == "POST":
@@ -674,6 +721,10 @@ def handle_request(
     except finance.TransactionNotFoundError as error:
         return json_response(404, {"error": str(error)})
     except finance.TransactionStateConflictError as error:
+        return json_response(409, {"error": str(error)})
+    except finance.BudgetAlertNotFoundError as error:
+        return json_response(404, {"error": str(error)})
+    except finance.BudgetAlertStateConflictError as error:
         return json_response(409, {"error": str(error)})
     except orchestrator.OrchestrationError as error:
         return json_response(error.status, {"error": str(error)})

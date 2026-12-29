@@ -239,10 +239,45 @@ async function loadBudgets() {
     track.className = "progress-track";
     const bar = document.createElement("span");
     bar.style.width = `${Math.min(percentage, 100)}%`;
-    if (percentage >= 100) bar.classList.add("over");
-    else if (percentage >= 80) bar.classList.add("watch");
+    if (percentage >= (budget.alertPercent ?? 100)) bar.classList.add("over");
+    else if (percentage >= (budget.warnPercent ?? 80)) bar.classList.add("watch");
     track.append(bar);
     row.append(heading, track);
+    list.append(row);
+  }
+}
+
+async function loadBudgetAlerts() {
+  const { alerts, summary } = await request("/api/budgets/alerts");
+  const open = alerts.filter((alert) => alert.status !== "resolved");
+  $("#budget-alert-summary").textContent = open.length
+    ? `${summary.critical} critical · ${summary.warning} warning`
+    : "";
+  const list = $("#budget-alerts");
+  list.replaceChildren();
+  if (!open.length) {
+    list.append(node("p", "empty-note", "No budget alerts this month."));
+    return;
+  }
+  for (const alert of open) {
+    const row = document.createElement("div");
+    row.className = `budget-alert ${alert.level} ${alert.status}`;
+    row.append(node("span", "", alert.message));
+    if (alert.status === "active") {
+      const button = node("button", "secondary-button", "Acknowledge");
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        try {
+          await request(`/api/budgets/alerts/${alert.id}/acknowledge`, {
+            method: "POST", body: "{}",
+          });
+          await loadBudgetAlerts();
+        } catch (error) {
+          notify(error.message, true);
+        }
+      });
+      row.append(button);
+    }
     list.append(row);
   }
 }
@@ -406,7 +441,7 @@ $("#transaction-form").addEventListener("submit", async (event) => {
     await request("/api/transactions", { method: "POST", body: JSON.stringify(data) });
     form.reset();
     form.elements.date.value = new Date().toISOString().slice(0, 10);
-    await Promise.all([loadOverview(), loadTransactions(), loadBudgets()]);
+    await Promise.all([loadOverview(), loadTransactions(), loadBudgets(), loadBudgetAlerts()]);
     notify("Transaction saved.");
   } catch (error) {
     notify(error.message, true);
@@ -417,10 +452,14 @@ $("#budget-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const data = Object.fromEntries(new FormData(form));
+  for (const field of ["warnPercent", "alertPercent"]) {
+    if (data[field] === "") delete data[field];
+    else data[field] = Number(data[field]);
+  }
   try {
     await request("/api/budgets", { method: "POST", body: JSON.stringify(data) });
     form.reset();
-    await Promise.all([loadOverview(), loadBudgets()]);
+    await Promise.all([loadOverview(), loadBudgets(), loadBudgetAlerts()]);
     notify("Monthly budget saved.");
   } catch (error) {
     notify(error.message, true);
@@ -434,7 +473,7 @@ $("#run-review").addEventListener("click", async (event) => {
   try {
     const workflow = await request("/api/workflows", { method: "POST", body: "{}" });
     showReview(workflow);
-    await Promise.all([loadOverview(), loadBudgets(), loadWorkflowHistory()]);
+    await Promise.all([loadOverview(), loadBudgets(), loadBudgetAlerts(), loadWorkflowHistory()]);
     notify("Finance review completed.");
   } catch (error) {
     notify(error.message, true);
@@ -546,6 +585,7 @@ async function refresh() {
     loadOverview(),
     loadTransactions(),
     loadBudgets(),
+    loadBudgetAlerts(),
     loadWorkflowHistory(),
     loadOrchestratorStatus(),
     loadOrchestratorHistory(),
