@@ -95,6 +95,39 @@ budget also includes a clearly labelled linear month-end projection based on
 elapsed days. These flags request human review; they do not prove wrongdoing
 or authorize payments.
 
+### Category budget alerts
+
+Each budget can carry its own alert thresholds: `warnPercent` (default: the
+`budgetWatchPercent` setting, 80%) and `alertPercent` (default: 100%). Set
+them when saving a budget, omit them to keep the current values, or pass
+`null` to clear a threshold back to its default; the warning threshold must
+stay below the alert threshold.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/budgets \
+  -H 'Content-Type: application/json' \
+  -d '{"category":"software","limit":500,"warnPercent":70,"alertPercent":95}'
+curl 'http://127.0.0.1:8000/api/budgets/alerts'
+```
+
+`GET /api/budgets/alerts` evaluates the current month (or `?month=YYYY-MM`)
+and returns one persisted alert per category, month, and level (`warning` or
+`critical`), with spent, pending, remaining, over-by, and utilisation
+figures plus a summary count. Posted spend decides whether a threshold is
+crossed; pending spend is reported on the alert but never triggers one.
+Re-evaluating refreshes figures instead of duplicating alerts, an alert
+resolves itself once spend falls back below its threshold, and crossing
+again reopens it. Filter with `status` (`active`, `acknowledged`,
+`resolved`) and `level`, pass `evaluate=false` to read stored alerts without
+re-evaluating, or trigger evaluation explicitly with
+`POST /api/budgets/alerts/evaluate` and an optional `{"month":"YYYY-MM"}`
+body. Acknowledge an open alert with
+`POST /api/budgets/alerts/{id}/acknowledge`; the acknowledgement survives
+re-evaluation while the alert still applies. The dashboard lists open
+alerts next to the budget status, and every finance review evaluates alerts
+and includes them as `budgetAlerts` in its result. Alerts are notifications
+for review only — nothing is sent anywhere and no payment is blocked.
+
 ## LLM and enterprise agent orchestration
 
 The Agent workspace is an actual LLM-backed coordinator, separate from the deterministic finance review. It repeatedly asks the configured model for one next action, validates that action against capabilities discovered for this run, executes it, and returns the result to the model. The coordinator stops after five tool/delegation actions and asks the model to synthesize the available evidence.
@@ -162,7 +195,7 @@ curl -X PUT http://127.0.0.1:8000/api/settings \
 | Interface | Routes | Purpose |
 | --- | --- | --- |
 | Web application | `/` | Manage a ledger, set category budgets, and review findings |
-| REST API | `/api/overview`, `/api/transactions`, `/api/reports/categories`, `/api/budgets`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
+| REST API | `/api/overview`, `/api/transactions`, `/api/reports/categories`, `/api/budgets`, `/api/budgets/alerts`, `/api/workflows`, `/api/settings` | Integrate finance records and reviews with other services |
 | LLM orchestrator | `/api/agent/status`, `/api/agent/runs` | Plan read-only MCP calls, delegate to A2A agents, and inspect persisted traces |
 | Ledger operations | `/api/transactions/import`, `/api/transactions/export`, `/api/transactions/{id}`, `/api/transactions/{id}/post`, `/api/transactions/{id}/events` | Import/export statements, edit or delete records, and reconcile pending transactions |
 | MCP | `POST /mcp` | JSON-RPC `initialize`, `tools/list`, and `tools/call` (2025-06-18) |

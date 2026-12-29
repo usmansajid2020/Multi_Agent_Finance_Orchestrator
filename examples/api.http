@@ -36,3 +36,32 @@ POST http://127.0.0.1:8000/api/workflows
 Content-Type: application/json
 
 {}
+
+### Save a budget with custom alert thresholds (warn at 70%, alert at 95%)
+POST http://127.0.0.1:8000/api/budgets
+Content-Type: application/json
+
+{
+  "category": "software",
+  "limit": 500,
+  "warnPercent": 70,
+  "alertPercent": 95
+}
+
+### Budget alerts for the current month (evaluates first; add &evaluate=false to only read)
+GET http://127.0.0.1:8000/api/budgets/alerts
+
+### Budget alerts for one month, open critical alerts only
+GET http://127.0.0.1:8000/api/budgets/alerts?month=2026-11&status=active&level=critical
+
+### Evaluate budget alerts explicitly
+POST http://127.0.0.1:8000/api/budgets/alerts/evaluate
+Content-Type: application/json
+
+{ "month": "2026-11" }
+
+### Acknowledge an alert (replace the id with one from the alerts list)
+POST http://127.0.0.1:8000/api/budgets/alerts/00000000-0000-0000-0000-000000000000/acknowledge
+Content-Type: application/json
+
+{}
